@@ -43,6 +43,7 @@ from mail_lib import Mailer
 import question_categories
 import rec_processing
 import soundex
+import asr_error
 import bert_matcher
 import sv_util
 from sv_api import QuizzrAPISpec
@@ -801,24 +802,15 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 return {"correct": verdict["correct"]}
             app.logger.warning("Answer matcher model not ready; judging with string matching")
 
-        answer_similarity = fuzz.token_set_ratio(user_answer, correct_answer)
-        _debug_variable("answer_similarity", answer_similarity)
-        correct = answer_similarity >= app.config["MIN_ANSWER_SIMILARITY"]
-
-        # Fall back to Soundex so a phonetically correct answer that is misspelled or
-        # mis-transcribed ("neechee" for "Nietzsche") still scores.
-        min_phonetic = app.config.get("MIN_ANSWER_PHONETIC_SIMILARITY")
-        if not correct and min_phonetic is not None:
-            user_code = soundex.encode_phrase(user_answer)
-            correct_code = soundex.encode_phrase(correct_answer)
-            _debug_variable("user_answer_soundex", user_code)
-            _debug_variable("correct_answer_soundex", correct_code)
-            if user_code and correct_code:
-                phonetic_similarity = fuzz.token_set_ratio(user_code, correct_code)
-                _debug_variable("phonetic_similarity", phonetic_similarity)
-                correct = phonetic_similarity >= min_phonetic
-
-        return {"correct": correct}
+        # Fall back to fuzzy string matching, then Soundex so a phonetically correct answer
+        # that is misspelled or mis-transcribed ("neechee" for "Nietzsche") still scores.
+        verdict = bert_matcher.string_judge(user_answer, correct_answer,
+                                            app.config["MIN_ANSWER_SIMILARITY"],
+                                            app.config.get("MIN_ANSWER_PHONETIC_SIMILARITY"))
+        for key, value in verdict.items():
+            if key != "correct":
+                _debug_variable(key, value)
+        return {"correct": verdict["correct"]}
 
     @app.route("/answer_full/<int:qid>", methods=["GET"])
     def get_answer(qid):
@@ -981,6 +973,20 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         correct = request.form.get("correct")
         if correct is not None:
             metadata["correct"] = str(correct).lower() == "true"
+
+        # How far the ASR transcript is from the expected answer (WER/CER, closest alternate).
+        # Stored with the recording so ASR error on spoken answers can be analysed later; see
+        # asr_error.py for what the numbers do and don't mean.
+        if transcript and metadata.get("qb_id") is not None:
+            try:
+                question = qtpm.rec_questions.find_one({"qb_id": metadata["qb_id"]}, {"answer": 1})
+                expected = (question or {}).get("answer")
+                if expected:
+                    metadata.setdefault("expectedAnswer", expected)
+                    metadata["asrError"] = asr_error.answer_asr_error(
+                        transcript, expected, bert_matcher.alternates(expected))
+            except Exception:
+                app.logger.exception(f"Could not score ASR error for qb_id {metadata['qb_id']}")
 
         wav_bytes = recording.read()
         if not wav_bytes:

@@ -302,6 +302,24 @@ def score(guess: str, reference: str, question: str = "") -> Optional[float]:
         return _score_one(reference, candidate, question or "")
 
 
+def string_judge(guess: str, answer: str, min_similarity: float, min_phonetic: Optional[float]) -> dict:
+    """The fallback judge used while the model isn't loaded: fuzzy string match, then Soundex.
+
+    Accepts when ``fuzz.token_set_ratio(guess, answer) >= min_similarity``, or, failing that,
+    when the Soundex codes of the two match at ``min_phonetic`` or above (a phonetically right
+    answer that was misspelled or mis-transcribed, "neechee" for "Nietzsche"). Pass
+    ``min_phonetic=None`` to skip the Soundex step. Returns the scores so callers can log them."""
+    similarity = fuzz.token_set_ratio(guess, answer)
+    result = {"correct": similarity >= min_similarity, "similarity": similarity}
+    if not result["correct"] and min_phonetic is not None:
+        guess_code, answer_code = soundex.encode_phrase(guess), soundex.encode_phrase(answer)
+        result.update(guess_soundex=guess_code, answer_soundex=answer_code)
+        if guess_code and answer_code:
+            result["phonetic_similarity"] = fuzz.token_set_ratio(guess_code, answer_code)
+            result["correct"] = result["phonetic_similarity"] >= min_phonetic
+    return result
+
+
 def judge(guess: str, answer: str, question: str, min_similarity: float, min_score: float) -> Optional[dict]:
     """Decide whether ``guess`` earns the points. None if the model isn't loaded.
 
