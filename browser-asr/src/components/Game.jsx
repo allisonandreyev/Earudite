@@ -13,6 +13,7 @@ import {
   GAMESETTINGS,
 } from "../store";
 import AnswerBox from "./AnswerBox.jsx";
+import { canSeeQuestionQuality } from "../featureFlags";
 // import axios from 'axios';
 
 // icons
@@ -20,6 +21,8 @@ import PersonIcon from "@material-ui/icons/Person";
 import CloseIcon from '@material-ui/icons/Close';
 import ThumbUpIcon from '@material-ui/icons/ThumbUp';
 import ThumbDownIcon from '@material-ui/icons/ThumbDown';
+import StarIcon from '@material-ui/icons/Star';
+import StarBorderIcon from '@material-ui/icons/StarBorder';
 import CheckIcon from '@material-ui/icons/Check';
 import VolumeUpIcon from '@material-ui/icons/VolumeUp';
 
@@ -89,99 +92,135 @@ function PreviousAnswers(props) {
 }
 
 function GameRatePopup(props) {
-  const [showing, setShowing] = useState("hidden");
-  const [hoverUp, setHoverUp] = useState(false);
-  const [hoverDown, setHoverDown] = useState(false);
+  // Shown after each question (and at the end of the game) for the question that just ended.
+  // Two independent parts: thumbs for the recording, and (feature-flagged) 1–5 stars for the question.
   const socket = useRecoilValue(SOCKET);
   const authtoken = useRecoilValue(AUTHTOKEN);
-  const [prevQ, setPrevQ] = useState(props.state.question);
+  const profile = useRecoilValue(PROFILE);
+  const showStars = canSeeQuestionQuality(profile);
+
+  const [visible, setVisible] = useState(false);
+  const [voted, setVoted] = useState(false);
+  const [stars, setStars] = useState(0);
+  const [hoverStars, setHoverStars] = useState(0);
+  const [hoverUp, setHoverUp] = useState(false);
+  const [hoverDown, setHoverDown] = useState(false);
+  // Keyed on round AND question: question resets to 1 each round, so watching it alone missed the
+  // last question of every round.
+  const qKey = props.state.round + ":" + props.state.question;
+  const [prevKey, setPrevKey] = useState(qKey);
+
+  function reset() {
+    setVisible(true);
+    setVoted(false);
+    setStars(0);
+    setHoverStars(0);
+    setHoverUp(false);
+    setHoverDown(false);
+  }
 
   useEffect(() => {
     if(props.finished) {
-      setShowing("vote");
+      reset();
     }
   },[props.finished])
 
   useEffect(() => {
-    if(props.state.question !== prevQ && props.state.question > 1) {
-      setPrevQ(props.state.question);
-      setShowing("vote");
+    if(qKey !== prevKey) {
+      setPrevKey(qKey);
+      // round 1 question 1 is the start of the game: nothing has been played yet
+      if(!(props.state.round === 1 && props.state.question === 1) && props.state.round > 0) {
+        reset();
+      }
     }
-  },[props.state, prevQ])
+  },[qKey, prevKey, props.state.round, props.state.question])
 
-  useEffect(()=> {
-    setHoverUp(false);
-    setHoverDown(false);
-  }, [showing])
-
-  function UpClick() {
-    setShowing("thanks");
-    socket.emit("feedback", {
-      auth: authtoken,
-      vote: "good"
-    });
+  function vote(value) {
+    setVoted(true);
+    socket.emit("feedback", { auth: authtoken, vote: value });
   }
 
-  function DownClick() {
-    setShowing("thanks");
-    socket.emit("feedback", {
-      auth: authtoken,
-      vote: "bad"
-    });
+  function rate(value) {
+    setStars(value);
+    socket.emit("ratequestion", { auth: authtoken, rating: value });
   }
 
-  if(showing === "vote") {
+  if(!visible) {
+    return <div></div>;
+  }
+
+  // Only a person's recording can be rated: computer-voice readings and text-only questions have
+  // no recording worth a thumbs up/down. props.rateRecording comes from the server's
+  // "questionended" event for the question that just ended.
+  const rateRecording = !!props.rateRecording;
+  if(!rateRecording && !showStars) {
+    return <div></div>;
+  }
+
+  const done = (voted || !rateRecording) && (!showStars || stars > 0);
+  if(done) {
     return (
       <div id="game-rate-popup">
         <div class="game-rate-wrapper">
           <div class="game-rate-header">
             <div class="game-rate-header-title">
-              How was that recording?
+              Thank you for your feedback!
             </div>
           </div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div id="game-rate-popup">
+      <div class="game-rate-wrapper">
+        {showStars &&
+          <>
+            <div class="game-rate-header">
+              <div class="game-rate-header-title">
+                {stars > 0 ? "Thanks! You rated the question " + stars + "/5" : "How good was that question?"}
+              </div>
+            </div>
+            <div class="game-rate-stars" onMouseLeave={() => setHoverStars(0)}>
+              {[1, 2, 3, 4, 5].map((n) => (
+                <span
+                  key={n}
+                  class="game-rate-star"
+                  role="button"
+                  aria-label={n + " star" + (n > 1 ? "s" : "")}
+                  onMouseEnter={() => setHoverStars(n)}
+                  onClick={() => rate(n)}
+                >
+                  {n <= (hoverStars || stars)
+                    ? <StarIcon style={{ color: "#F5C451" }}/>
+                    : <StarBorderIcon style={{ color: "lightgray" }}/>}
+                </span>
+              ))}
+            </div>
+          </>
+        }
+        {rateRecording &&
+        <div class="game-rate-header" style={showStars ? { marginTop: "0.75rem" } : {}}>
+          <div class="game-rate-header-title">
+            {voted ? "Thanks for rating the recording!" : "How was that recording?"}
+          </div>
+        </div>}
+        {rateRecording && !voted &&
           <div class="game-rate-btn-wrapper">
-            {!hoverUp &&
-              <div class="game-rate-btn" onMouseEnter={()=>{setHoverUp(true)}} onMouseLeave={()=>{setHoverUp(false)}} onClick={UpClick}>
-                <ThumbUpIcon style={{ color:"lightgray" }}/>
-              </div>
-            }
-            {hoverUp &&
-              <div class="game-rate-btn game-rate-btn-green" onMouseEnter={()=>{setHoverUp(true)}} onMouseLeave={()=>{setHoverUp(false)}} onClick={UpClick}>
-                <ThumbUpIcon style={{ color:"#B0F5AB" }}/>
-              </div>
-            }
-            
-            {!hoverDown &&
-              <div class="game-rate-btn" onMouseEnter={()=>{setHoverDown(true)}} onMouseLeave={()=>{setHoverDown(false)}} onClick={DownClick}>
-                <ThumbDownIcon style={{ color:"lightgray" }}/>
-              </div>
-            }
-            {hoverDown &&
-              <div class="game-rate-btn game-rate-btn-red" onMouseEnter={()=>{setHoverDown(true)}} onMouseLeave={()=>{setHoverDown(false)}} onClick={DownClick}>
-                <ThumbDownIcon style={{ color:"#FC94A1" }}/>
-              </div>
-            }
-          </div>
-        </div>
-      </div>
-    )
-  } else if(showing === "thanks") {
-    return (
-      <div id="game-rate-popup">
-        <div class="game-rate-wrapper">
-          <div class="game-rate-header">
-            <div class="game-rate-header-title">
-              Thank you for your feedback! 
+            <div class={"game-rate-btn" + (hoverUp ? " game-rate-btn-green" : "")}
+              onMouseEnter={()=>{setHoverUp(true)}} onMouseLeave={()=>{setHoverUp(false)}} onClick={() => vote("good")}>
+              <ThumbUpIcon style={{ color: hoverUp ? "#B0F5AB" : "lightgray" }}/>
+            </div>
+            <div class={"game-rate-btn" + (hoverDown ? " game-rate-btn-red" : "")}
+              onMouseEnter={()=>{setHoverDown(true)}} onMouseLeave={()=>{setHoverDown(false)}} onClick={() => vote("bad")}>
+              <ThumbDownIcon style={{ color: hoverDown ? "#FC94A1" : "lightgray" }}/>
             </div>
           </div>
-        </div>
+        }
       </div>
-    )
-  } else {
-    return (
-      <div></div>
-    )
-  }
+    </div>
+  )
 }
 
 // player display w/ score in-game
@@ -423,6 +462,9 @@ function Game() {
   // spoken before the clip and its text stays hidden until the question ends.
   const [showText, setShowText] = useState(true);
   const [reader, setReader] = useState(null);
+  // Who read the question that just ended ("human" / "tts" / null): decides whether the rating
+  // popup offers "How was that recording?".
+  const [endedReader, setEndedReader] = useState(null);
 
   // URLS
   const urls = useRecoilValue(URLS);
@@ -522,6 +564,10 @@ function Game() {
       totalTimeSetRef.current = false;
     };
 
+    const questionEndedListener = (data) => {
+      setEndedReader((data && data["reader"]) || null);
+    };
+
     const hlsPlayListener = (data) => {
       var video = document.getElementById("hls");
       if (video) video.play();
@@ -541,6 +587,7 @@ function Game() {
     state.socket.on("answeredcorrectly", answeredCorrectlyListener);
     state.socket.on("hlsupdate", hlsListener);
     state.socket.on("hlsplay", hlsPlayListener);
+    state.socket.on("questionended", questionEndedListener);
 
     return function cleanSockets() {
       state.socket.off("connect", reconnectListener);
@@ -550,6 +597,7 @@ function Game() {
       state.socket.off("answeredcorrectly", answeredCorrectlyListener);
       state.socket.off("hlsupdate", hlsListener);
       state.socket.off("hlsplay", hlsPlayListener);
+      state.socket.off("questionended", questionEndedListener);
     };
     // Registered once per socket. This effect previously had NO dependency array, so it tore down
     // and re-attached all six handlers on every single render — and the server emits gamestate
@@ -644,12 +692,15 @@ function Game() {
     });
   }
 
-  function answer(txt) {
+  // alternatives: the speech recognizer's n-best transcripts of a spoken answer, [{text, conf}]
+  // (empty for a typed one). The server's judge weighs them; see quizzr-server/dan_judge.py.
+  function answer(txt, alternatives) {
     // console.log("answered",txt);
     setLastSubmittedAnswer(txt);
     state.socket.emit("answer", {
       auth: authtoken,
       answer: txt,
+      alternatives: Array.isArray(alternatives) ? alternatives.slice(0, 6) : [],
     });
   }
 
@@ -664,7 +715,7 @@ function Game() {
             </div>
           </div>
 
-          <GameRatePopup state={state} finished={false}/>
+          <GameRatePopup state={state} finished={false} rateRecording={endedReader === "human"}/>
 
           <div class="game1-big-white-panel">
             <div class="game1-content-wrapper">
@@ -834,7 +885,7 @@ function Game() {
 
       return (
         <div class="big-white-panel-wrapper">
-          <GameRatePopup state={state} finished={true}/>
+          <GameRatePopup state={state} finished={true} rateRecording={endedReader === "human"}/>
           <div class="big-white-panel">
             <div class="game-postgame-content-wrapper">
               <div class="game-postgame-standings-title">Final Standings</div>
@@ -875,7 +926,7 @@ function Game() {
 
       return (
         <div class="big-white-panel-wrapper">
-          <GameRatePopup state={state} finished={true}/>
+          <GameRatePopup state={state} finished={true} rateRecording={endedReader === "human"}/>
           <div class="big-white-panel">
             <div class="game-postgame-content-wrapper">
               <div class="game-postgame-standings-title">Final Standings</div>

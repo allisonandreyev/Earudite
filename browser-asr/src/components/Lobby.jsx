@@ -14,22 +14,44 @@ import {
 // How questions are presented. Mirrors lobby.QUESTION_MODES on the socket server.
 export const QUESTION_MODES = [
     { id: 'text', label: 'Audio + Text', help: 'The clip plays with the question shown on screen.' },
-    { id: 'human', label: 'Read by a Person', help: 'A person reads the question aloud, then the clip plays. Only questions someone has recorded are used.' },
+    { id: 'human', label: 'Human Read', help: 'A person reads the question aloud, then the clip plays. Only questions someone has recorded are used.' },
     { id: 'tts', label: 'Read by Computer', help: 'A computer voice reads the question aloud, then the clip plays.' },
 ];
 
+// Which question pool a game draws from. Mirrors lobby.QUESTION_SETS on the socket server.
+// QANTA questions have no clip: the computer voice reads the whole question (in every mode; "Read by
+// a Person" uses a person's recording where one exists).
+export const QUESTION_SETS = [
+    { id: 'audita', label: 'Audio Clips', help: 'The original Earudite questions: identify a music or sound clip.' },
+    { id: 'qanta', label: 'Quiz Bowl', help: 'Classic quiz bowl tossups from the QANTA dataset. Buzz as soon as you know it.' },
+];
+
+// The modes as they read for a question set. Quiz bowl questions have no clip and are always read
+// aloud, so "Audio + Text" / "Read by Computer" would describe the same reading twice; there the
+// choice is just whether the text is on screen, or a person's recording instead.
+const QANTA_MODE_TEXT = {
+    text: { label: 'Listen + Text', help: 'The question is read aloud and shown on screen as it is read.' },
+    tts: { label: 'TTS', help: 'The question is read aloud with no text on screen, like a real quiz bowl match.' },
+    human: { label: 'Human Read', help: "A person's recording of the question. Only questions someone has recorded are used." },
+};
+export function modesFor(questionSet) {
+    if (questionSet !== 'qanta') return QUESTION_MODES;
+    return QUESTION_MODES.map((m) => ({ ...m, ...QANTA_MODE_TEXT[m.id] }));
+}
+
 // How many questions have a person's recording. "Read by a person" plays only those, so the option
 // is unavailable while this is 0. null while loading (the option stays usable until we know).
-export function useHumanQuestionCount() {
+export function useHumanQuestionCount(questionSet) {
     const urls = useRecoilValue(URLS);
     const [count, setCount] = useState(null);
     useEffect(() => {
         let live = true;
-        axios.get(urls['dataflow'] + '/question/human_count')
+        setCount(null);
+        axios.get(urls['dataflow'] + '/question/human_count', { params: questionSet ? { dataset: questionSet } : {} })
             .then((r) => { if (live) setCount(r.data.count); })
             .catch(() => { /* leave it usable; the server reports an empty pool when starting */ });
         return () => { live = false; };
-    }, [urls]);
+    }, [urls, questionSet]);
     return count;
 }
 
@@ -212,7 +234,7 @@ function Lobby() {
     const setScreen = useSetRecoilState(SCREEN);
     const authtoken = useRecoilValue(AUTHTOKEN);
     const [recoilGameSettings, setRecoilGameSettings] = useRecoilState(GAMESETTINGS);
-    const humanCount = useHumanQuestionCount();
+    // humanCount is declared below, once gameSettings (and so the chosen question set) exists.
     // Quick Play has already asked the server to start the game, so open on the loading screen.
     const [lobbyScreen, setLobbyScreen] = useState(recoilGameSettings['quickstart'] ? "loading" : "inlobby");
 
@@ -224,6 +246,7 @@ function Lobby() {
         (state, newState) => ({...state, ...newState}),
         initialGameSettings
     );
+    const humanCount = useHumanQuestionCount(gameSettings['question_set'] || 'audita');
 
     // The quickstart flag is for this lobby only; the next lobby must open on its settings.
     useEffect(() => {
@@ -249,6 +272,7 @@ function Lobby() {
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
                 'question_mode': data['question_mode'] || 'text',
+                'question_set': data['question_set'] || 'audita',
             });
             setLobbyCode(data['code']);
         };
@@ -358,6 +382,18 @@ function Lobby() {
             run: () => updateSettings({ question_mode: 'tts' }),
         },
         {
+            id: 'lobby.setQanta',
+            label: 'Quiz bowl questions',
+            phrases: ['quiz bowl', 'quizbowl', 'quiz bowl questions', 'qanta'],
+            run: () => updateSettings({ question_set: 'qanta' }),
+        },
+        {
+            id: 'lobby.setAudita',
+            label: 'Audio clip questions',
+            phrases: ['audio clips', 'audio questions', 'clip questions', 'original questions'],
+            run: () => updateSettings({ question_set: 'audita' }),
+        },
+        {
             id: 'lobby.teams0',
             label: 'No teams',
             phrases: ['no teams', 'teams off', 'free for all'],
@@ -415,9 +451,22 @@ function Lobby() {
                             </div> */}
                         </div>
                         <div class="lobby-gamesettings-setting-wrapper">
+                            <div>Question set</div>
+                            <div class="lobby-gamesettings-hor-flex">
+                                {QUESTION_SETS.map((qs) => (
+                                    <Tooltip key={qs.id} title={qs.help} position="top" trigger="mouseenter" unmountHTMLWhenHide="true">
+                                        <div onClick={() => updateSettings({'question_set': qs.id})}
+                                             className={"lobby-gamesettings-selector-item " + ((gameSettings['question_set'] || 'audita') === qs.id ? "lobby-gamesettings-selector-selected" : "")}>
+                                            {qs.label}
+                                        </div>
+                                    </Tooltip>
+                                ))}
+                            </div>
+                        </div>
+                        <div class="lobby-gamesettings-setting-wrapper">
                             <div>Questions</div>
                             <div class="lobby-gamesettings-hor-flex">
-                                {QUESTION_MODES.map((m) => {
+                                {modesFor(gameSettings['question_set'] || 'audita').map((m) => {
                                     const st = modeState(m, humanCount);
                                     return (
                                         <Tooltip key={m.id} title={st.help} position="top" trigger="mouseenter" unmountHTMLWhenHide="true">

@@ -448,3 +448,15 @@
   white-space: normal;
   text-align: center;
 }
+
+.game-rate-stars {
+  display: flex;
+  justify-content: center;
+  gap: 0.15rem;
+  margin-top: 0.4rem;
+}
+
+.game-rate-star {
+  cursor: pointer;
+  display: inline-flex;
+}

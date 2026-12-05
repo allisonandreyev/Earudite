@@ -31,3 +31,6 @@ server/build.prev/
 
 # Piper voice models for the HLS server (63 MB each); see hls/hls_server.py PIPER_VOICE_PATH
 hls/voices/
+
+# DAN answer-judge training data (regenerable: quizzr-server/maintenance/dan_make_data.py)
+quizzr-server/data/

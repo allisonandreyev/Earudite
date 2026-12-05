@@ -7,7 +7,7 @@ import { useVoiceCommands } from "../voice/registry";
 import { useEffect } from "react";
 import { useAlert } from 'react-alert'
 import Tutorial, { tutorialSeen } from "./Tutorial.jsx";
-import { QUESTION_MODES, useHumanQuestionCount, modeState } from "./Lobby.jsx";
+import { QUESTION_MODES, QUESTION_SETS, useHumanQuestionCount, modeState, modesFor } from "./Lobby.jsx";
 import FlashOnIcon from '@material-ui/icons/FlashOn';
 
 
@@ -204,6 +204,7 @@ function StartCasualSoloLobbyButton(props) {
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
                 'question_mode': data['question_mode'] || 'text',
+                'question_set': data['question_set'] || 'audita',
             });
             setLobbyCode(data['code']);
             setPlayScreen("casualsolo");
@@ -252,6 +253,7 @@ function StartCustomLobbyButton() {
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
                 'question_mode': data['question_mode'] || 'text',
+                'question_set': data['question_set'] || 'audita',
             });
             setLobbyCode(data['code']);
             setPlayScreen("custom");
@@ -303,6 +305,15 @@ function loadQuickMode() {
     } catch (e) { return 'text'; }
 }
 
+const QUICK_SET_KEY = 'earudite_quickplay_set';
+
+function loadQuickSet() {
+    try {
+        const s = window.localStorage.getItem(QUICK_SET_KEY);
+        return QUESTION_SETS.some((q) => q.id === s) ? s : 'audita';
+    } catch (e) { return 'audita'; }
+}
+
 // Set while a Quick Play lobby is being created, so only Quick Play's listener acts on the reply.
 let quickPlayPending = false;
 
@@ -313,7 +324,8 @@ function QuickPlayCard() {
     const setGameSettings = useSetRecoilState(GAMESETTINGS);
     const authtoken = useRecoilValue(AUTHTOKEN);
     const [mode, setMode] = useState(loadQuickMode);
-    const humanCount = useHumanQuestionCount();
+    const [questionSet, setQuestionSet] = useState(loadQuickSet);
+    const humanCount = useHumanQuestionCount(questionSet);
     // A remembered "human" choice is useless once we know nothing has been recorded.
     const effectiveMode = mode === 'human' && humanCount === 0 ? 'text' : mode;
 
@@ -330,6 +342,7 @@ function QuickPlayCard() {
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
                 'question_mode': data['question_mode'] || 'text',
+                'question_set': data['question_set'] || 'audita',
                 // Lobby opens straight on its loading screen instead of the settings.
                 'quickstart': true,
             });
@@ -350,8 +363,13 @@ function QuickPlayCard() {
         socket.emit("startlobby", {
             auth: authtoken,
             gamemode: "custom",
-            settings: { ...QUICK_PLAY_SETTINGS, question_mode: effectiveMode },
+            settings: { ...QUICK_PLAY_SETTINGS, question_mode: effectiveMode, question_set: questionSet },
         });
+    }
+
+    function pickSet(qs) {
+        setQuestionSet(qs);
+        try { window.localStorage.setItem(QUICK_SET_KEY, qs); } catch (e) { /* private mode */ }
     }
 
     function pickMode(m) {
@@ -378,7 +396,16 @@ function QuickPlayCard() {
                 Setup free mini-game!
             </div>
             <div class="play-quickplay-modes">
-                {QUESTION_MODES.map((m) => {
+                {QUESTION_SETS.map((qs) => (
+                    <div key={qs.id} title={qs.help}
+                         className={"play-quickplay-mode " + (questionSet === qs.id ? "play-quickplay-mode-selected" : "")}
+                         onClick={() => pickSet(qs.id)}>
+                        {qs.label}
+                    </div>
+                ))}
+            </div>
+            <div class="play-quickplay-modes">
+                {modesFor(questionSet).map((m) => {
                     const st = modeState(m, humanCount);
                     return (
                         <div key={m.id} title={st.help}
@@ -416,6 +443,7 @@ function JoinCustomLobbyCard(props) {
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
                 'question_mode': data['question_mode'] || 'text',
+                'question_set': data['question_set'] || 'audita',
             });
             setLobbyCode(data['code']);
             setPlayScreen("custom");

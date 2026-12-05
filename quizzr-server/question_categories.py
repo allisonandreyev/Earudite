@@ -25,12 +25,21 @@ CATEGORY_BUCKETS: Dict[str, List[Tuple[str, Optional[str]]]] = {
     # the client shows and passes back as the `category` query param.
     "Music ID": [("name", None)],
     "Musical Elements": [("element", None)],
-    "Sports/Pop Culture": [("pop", None)],
+    # "Trash" is quiz bowl's own name for pop culture and sports (QANTA).
+    "Sports/Pop Culture": [("pop", None), ("Trash", None)],
     "Character/Person": [("person", None)],
-    "Geography": [("geo", None)],
+    "Geography": [("geo", None), ("Geography", None)],
     "Sound/Environment": [("sound", None)],
+    # QANTA's quiz bowl categories, written by maintenance/import_qanta.py. Stored as QANTA spells
+    # them (capitalised), so they can't collide with AUDITA's lowercase values.
+    "History": [("History", None)],
+    "Literature": [("Literature", None)],
+    "Science": [("Science", None)],
+    "Fine Arts": [("Fine Arts", None)],
+    "Social Science": [("Social Science", None)],
+    "Religion/Myth/Philosophy": [("Religion", None), ("Mythology", None), ("Philosophy", None)],
     # No explicit rule set for Miscellaneous — it's the fallback in bucket_for() /
-    # category_to_mongo_filter() for anything not matched above.
+    # category_to_mongo_filter() for anything not matched above (e.g. QANTA's "Current Events").
 }
 
 MISC_BUCKET = "Miscellaneous"

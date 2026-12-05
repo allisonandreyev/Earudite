@@ -66,6 +66,9 @@ class QuizzrTPM:
         self.games: Collection = self.database.Games
         self.leaderboard_archive: Collection = self.database.LeaderboardArchive
         self.leaderboard: Collection = self.database.Leaderboard
+        # Question-quality leaderboard (see question_quality.py). Keyed by qb_id / "<qb_id>:<userId>".
+        self.question_stats: Collection = self.database.QuestionStats
+        self.question_ratings: Collection = self.database.QuestionRatings
 
         self.rec_question_ids = self.get_ids(self.rec_questions)
         self.unrec_question_ids = self.get_ids(self.unrec_questions)

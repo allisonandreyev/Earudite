@@ -16,7 +16,13 @@ export const QUESTION_CATEGORIES: QuestionCategoryOption[] = [
     { id: "Character/Person", label: "Character/Person" },
     { id: "Geography", label: "Geography" },
     { id: "Sound/Environment", label: "Sound/Environment" },
+    // Quiz bowl categories from the QANTA import.
+    { id: "History", label: "History" },
+    { id: "Literature", label: "Literature" },
+    { id: "Science", label: "Science" },
+    { id: "Fine Arts", label: "Fine Arts" },
+    { id: "Social Science", label: "Social Science" },
+    { id: "Religion/Myth/Philosophy", label: "Religion/Myth/Philosophy" },
     // question_categories.py also defines a "Miscellaneous" fallback bucket, deliberately omitted
-    // here: every AUDITA question maps to one of the buckets above, so it would always come back
-    // empty. Add it back if an import ever introduces a category with no rule of its own.
+    // here: it only holds QANTA's 438 "Current Events" questions.
 ];

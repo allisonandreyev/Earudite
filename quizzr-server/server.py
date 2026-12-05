@@ -41,6 +41,10 @@ from werkzeug.exceptions import abort
 from ratelimiter import RateLimiter
 from mail_lib import Mailer
 import question_categories
+import asr_noise
+import dan_judge
+import question_quality
+import qanta_text
 import rec_processing
 import soundex
 import bert_matcher
@@ -114,6 +118,11 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         # MIN_ANSWER_BERT_SCORE to None to disable the model entirely.
         "MIN_ANSWER_BERT_SIMILARITY": 90,
         "MIN_ANSWER_BERT_SCORE": 0.5,
+        # Spoken answers: when the judge above rejects the top transcript, the confidence-weighted
+        # DAN (dan_judge.py) looks at all of the recognizer's alternative transcripts, forced-decodes
+        # the low-confidence words (asr_noise.py), and may rescue it. Its threshold was calibrated
+        # on held-out data for a low false-accept rate. False disables it.
+        "DAN_ANSWER_RESCUE": True,
         "PROC_CONFIG": {
             "checkUnk": True,
             "unkToken": "<unk>",
@@ -266,6 +275,8 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
     # it first could hang the pre-screening process.
     if app_conf.get("MIN_ANSWER_BERT_SCORE") is not None:
         bert_matcher.start_loading(app.logger.getChild("bert_matcher"))
+    if app_conf.get("DAN_ANSWER_RESCUE"):
+        dan_judge.load(app.logger.getChild("dan_judge"))
 
     # System to send email addresses to new users.
     def _initialize_mailer():
@@ -750,6 +761,12 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         matching while the model is unavailable."""
         qid = request.args.get("qid")
         user_answer = request.args.get("a")
+        # Optional: the speech recognizer's n-best transcripts of a spoken answer, as JSON
+        # [{"text", "conf", "words"?: [[word, p], ...]}]. Absent for typed answers.
+        try:
+            alts = json.loads(request.args.get("alts") or "null")
+        except ValueError:
+            alts = None
 
         if qid is None or qid == '':
             return _make_err_response(
@@ -795,10 +812,11 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         min_bert = app.config.get("MIN_ANSWER_BERT_SCORE")
         if min_bert is not None:
             verdict = bert_matcher.judge(user_answer, correct_answer, question.get("transcript") or "",
-                                         app.config["MIN_ANSWER_BERT_SIMILARITY"], min_bert)
+                                         app.config["MIN_ANSWER_BERT_SIMILARITY"], min_bert,
+                                         tossup=question.get("dataset") == "qanta")
             if verdict is not None:
                 app.logger.info(f"Answer judged by BERT: qid={qid} {user_answer!r} -> {verdict}")
-                return {"correct": verdict["correct"]}
+                return _with_rescue(verdict["correct"], qid, user_answer, alts, question, correct_answer)
             app.logger.warning("Answer matcher model not ready; judging with string matching")
 
         answer_similarity = fuzz.token_set_ratio(user_answer, correct_answer)
@@ -818,7 +836,23 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 _debug_variable("phonetic_similarity", phonetic_similarity)
                 correct = phonetic_similarity >= min_phonetic
 
-        return {"correct": correct}
+        return _with_rescue(correct, qid, user_answer, alts, question, correct_answer)
+
+    def _with_rescue(correct, qid, user_answer, alts, question, correct_answer):
+        """Let the DAN overrule a rejection of a spoken answer (never an acceptance, never a typed
+        answer: with no ASR there is no recognition error to recover from)."""
+        if correct or not alts or not app.config.get("DAN_ANSWER_RESCUE") or not dan_judge.is_ready():
+            return {"correct": correct}
+        try:
+            hyps = asr_noise.normalize_hyps(alts, user_answer)
+            verdict = dan_judge.rescue(hyps, correct_answer, question.get("transcript") or "")
+        except Exception as e:
+            app.logger.warning(f"DAN rescue failed for qid={qid}: {e!r}")
+            return {"correct": correct}
+        if verdict is None:
+            return {"correct": correct}
+        app.logger.info(f"DAN rescue: qid={qid} {user_answer!r} alts={[h['text'] for h in hyps]} -> {verdict}")
+        return {"correct": verdict["correct"], **({"rescued": True} if verdict["correct"] else {})}
 
     @app.route("/answer_full/<int:qid>", methods=["GET"])
     def get_answer(qid):
@@ -1065,38 +1099,15 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         """
         return _gen_secret_key("socket")
 
-    @app.route("/downvote/<audio_id>", methods=["PATCH"])
-    def downvote(audio_id):
-        """Downvote an audio recording."""
-        args = request.get_json()
-        uid = args["userId"]
-        if "userId" not in args:
-            return _make_err_response(
-                "Argument 'userId' is undefined",
-                "undefined_arg",
-                HTTPStatus.BAD_REQUEST,
-                log_msg=True
-            )
-
-        user = qtpm.users.find_one({"_id": uid})
-        rec_votes = user.get("recVotes") or []
-        has_voted = False
-        for i, rec_vote in enumerate(rec_votes):
-            if rec_vote["id"] == audio_id:
-                has_voted = True
-                if rec_vote["vote"] == -1:  # Avoid downvoting twice.
-                    return '', HTTPStatus.OK
-                else:
-                    qtpm.users.update_one({"_id": uid}, {"$set": {f"recVotes.{i}.vote": -1}})
-                    qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"upvotes": -1}})
-                    break
-
-        if not has_voted:
-            qtpm.users.update_one({"_id": uid}, {"$push": {"recVotes": {"id": audio_id, "vote": -1}}})
-
-        result = qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"downvotes": 1}})
-
-        if result.matched_count == 0:
+    def _cast_rec_vote(audio_id: str, value: int):
+        """
+        Record the caller's +1/-1 vote on a recording. The voter is the user in the Authorization header (the
+        socket server forwards the player's own ID token). Voting the same way twice is a no-op; switching moves
+        the vote from one counter to the other.
+        """
+        uid = _verify_id_token()["uid"]
+        _block_users(uid)
+        if qtpm.audio.count_documents({"_id": audio_id}, limit=1) == 0:
             return _make_err_response(
                 f"Audio document with ID '{audio_id}' not found",
                 "doc_not_found",
@@ -1104,7 +1115,25 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 [audio_id],
                 True
             )
+
+        field = {1: "upvotes", -1: "downvotes"}
+        user = qtpm.users.find_one({"_id": uid}, {"recVotes": 1}) or {}
+        for i, rec_vote in enumerate(user.get("recVotes") or []):
+            if rec_vote.get("id") == audio_id:
+                if rec_vote.get("vote") == value:
+                    return '', HTTPStatus.OK
+                qtpm.users.update_one({"_id": uid}, {"$set": {f"recVotes.{i}.vote": value}})
+                qtpm.audio.update_one({"_id": audio_id}, {"$inc": {field[value]: 1, field[-value]: -1}})
+                return '', HTTPStatus.OK
+
+        qtpm.users.update_one({"_id": uid}, {"$push": {"recVotes": {"id": audio_id, "vote": value}}})
+        qtpm.audio.update_one({"_id": audio_id}, {"$inc": {field[value]: 1}})
         return '', HTTPStatus.OK
+
+    @app.route("/downvote/<audio_id>", methods=["PATCH"])
+    def downvote(audio_id):
+        """Downvote an audio recording."""
+        return _cast_rec_vote(audio_id, -1)
 
     @app.put("/game_results")
     def handle_game_results():
@@ -1218,8 +1247,21 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
             )
 
         update_game_histories(session)
+        _update_question_stats(session)
 
         return '', HTTPStatus.CREATED
+
+    def _update_question_stats(session):
+        """Fold a finished game's buzz data into the per-question QuestionStats counters."""
+        try:
+            increments = question_quality.session_increments(session)
+            if increments:
+                qtpm.question_stats.bulk_write([
+                    UpdateOne({"_id": qb_id}, {"$inc": inc, "$set": {"updatedAt": datetime.utcnow()}}, upsert=True)
+                    for qb_id, inc in increments.items()
+                ])
+        except Exception as e:  # Stats are best-effort; never fail the game upload over them
+            app.logger.error(f"Failed to update question stats for game {session.get('_id')}: {e!r}")
 
     def update_game_histories(session):
         """
@@ -1685,7 +1727,16 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         :param audio_id: The ID of the document in the Audio collection
         :return: A response containing the VTT as an octet stream
         """
-        audio_doc = qtpm.audio.find_one({"_id": audio_id}, {"vtt": 1, "batchUUID": 1})
+        audio_doc = qtpm.audio.find_one({"_id": audio_id}, {"vtt": 1, "batchUUID": 1, "textOnly": 1, "qb_id": 1})
+        if audio_doc is not None and audio_doc.get("textOnly") and audio_doc.get("vtt") is None:
+            # Text-only (QANTA) questions store no VTT; build it from the transcript, one cue per
+            # sentence, so it can never drift from the text. See qanta_text.py.
+            question = qtpm.rec_questions.find_one({"qb_id": audio_doc.get("qb_id")}, {"transcript": 1})
+            if not question or not question.get("transcript"):
+                abort(HTTPStatus.NOT_FOUND)
+            response = make_response(bytes(qanta_text.build_vtt(question["transcript"]), "utf-8"))
+            response.headers["Content-Type"] = "application/octet-stream"
+            return response
         if audio_doc is None or audio_doc.get("vtt") is None:
             abort(HTTPStatus.NOT_FOUND)
 
@@ -2263,7 +2314,10 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
     def human_recorded_question_count():
         """How many playable questions have a person's recording ("Read by a person" mode)."""
         qb_ids = _human_recorded_qb_ids()
-        count = len(qtpm.rec_questions.distinct("qb_id", {"qb_id": {"$in": qb_ids}})) if qb_ids else 0
+        query = {"qb_id": {"$in": qb_ids}}
+        if request.args.get("dataset"):  # the lobby's question set, as for GET /question
+            query["dataset"] = request.args["dataset"]
+        count = len(qtpm.rec_questions.distinct("qb_id", query)) if qb_ids else 0
         return {"count": count}
 
     @app.route("/question", methods=["GET"])
@@ -2293,6 +2347,12 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         if difficulty_range_arg:
             difficulty_range = [int(num) for num in re.split(r",\s*", difficulty_range_arg)]
             query['difficultyNum'] = {'$gte': difficulty_range[0], '$lte': difficulty_range[1]}
+
+        # The lobby's "Question set": "audita" (audio clips) or "qanta" (quiz bowl, read by TTS).
+        # Omitted = both pools, as before.
+        dataset = request.args.get("dataset")
+        if dataset:
+            query['dataset'] = dataset
 
         # "Read by a person" games draw only from questions someone has recorded.
         if request.args.get("humanOnly") in ("1", "true"):
@@ -2511,43 +2571,114 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
     @app.route("/upvote/<audio_id>", methods=["PATCH"])
     def upvote(audio_id):
         """Upvote an audio recording."""
-        args = request.get_json()
-        if "userId" not in args:
+        return _cast_rec_vote(audio_id, 1)
+
+    @app.put("/question/<int:qb_id>/rating")
+    def rate_question(qb_id):
+        """
+        Set the caller's 1–5 star rating of a question (re-rating replaces the old one). Called by the socket
+        server with the player's own ID token, since only it knows which question was just played.
+        """
+        uid = _verify_id_token()["uid"]
+        _block_users(uid)
+        args = request.get_json(silent=True) or {}
+        rating = args.get("rating")
+        if not isinstance(rating, int) or isinstance(rating, bool) or not 1 <= rating <= 5:
             return _make_err_response(
-                "Argument 'userId' is undefined",
-                "undefined_arg",
+                "Argument 'rating' must be an integer from 1 to 5",
+                "invalid_arg",
                 HTTPStatus.BAD_REQUEST,
-                log_msg=True
-            )
-        uid = args["userId"]
-
-        user = qtpm.users.find_one({"_id": uid})
-        rec_votes = user.get("recVotes") or []
-        has_voted = False
-        for i, rec_vote in enumerate(rec_votes):
-            if rec_vote["id"] == audio_id:
-                has_voted = True
-                if rec_vote["vote"] == 1:  # Avoid upvoting twice.
-                    return '', HTTPStatus.OK
-                else:
-                    qtpm.users.update_one({"_id": uid}, {"$set": {f"recVotes.{i}.vote": 1}})
-                    qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"downvotes": -1}})
-                    break
-
-        if not has_voted:
-            qtpm.users.update_one({"_id": uid}, {"$push": {"recVotes": {"id": audio_id, "vote": 1}}})
-
-        result = qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"upvotes": 1}})
-
-        if result.matched_count == 0:
-            return _make_err_response(
-                f"Audio document with ID '{audio_id}' not found",
-                "doc_not_found",
-                HTTPStatus.NOT_FOUND,
-                [audio_id],
+                ["rating"],
                 True
             )
+        if qtpm.rec_questions.count_documents({"qb_id": qb_id}, limit=1) == 0:
+            return _make_err_response(
+                f"Question with qb_id {qb_id} not found",
+                "doc_not_found",
+                HTTPStatus.NOT_FOUND,
+                [qb_id],
+                True
+            )
+
+        previous = qtpm.question_ratings.find_one_and_update(
+            {"_id": f"{qb_id}:{uid}"},
+            {"$set": {"qb_id": qb_id, "userId": uid, "rating": rating, "updatedAt": datetime.utcnow()}},
+            upsert=True,
+        )
+        if previous is None:
+            inc = {"ratingSum": rating, "ratingCount": 1}
+        else:
+            inc = {"ratingSum": rating - previous["rating"]}
+        qtpm.question_stats.update_one({"_id": qb_id}, {"$inc": inc}, upsert=True)
         return '', HTTPStatus.OK
+
+    @app.get("/leaderboard/questions")
+    def get_question_leaderboard():
+        """
+        Admin-only (not public yet): questions ranked by question_quality.quality_score, each with the user whose
+        human recording of it is best voted ("recordedBy", null if only the imported reading exists).
+
+        Query args: ``size`` (default DEFAULT_LEADERBOARD_SIZE), ``minPlays`` (default 1; rated-but-unplayed
+        questions are included when minPlays is 0).
+        """
+        uid = _verify_id_token()["uid"]
+        _block_users(uid)
+        profile = qtpm.users.find_one({"_id": uid}, {"permLevel": 1}) or {}
+        if profile.get("permLevel") != "admin":
+            abort(HTTPStatus.FORBIDDEN)
+
+        size = min(request.args.get("size", app.config["DEFAULT_LEADERBOARD_SIZE"], type=int),
+                   app.config["MAX_LEADERBOARD_SIZE"])
+        min_plays = request.args.get("minPlays", 1, type=int)
+
+        scored = []
+        for stats in qtpm.question_stats.find({"plays": {"$gte": min_plays}} if min_plays > 0 else {}):
+            row = question_quality.quality_score(stats)
+            row["qb_id"] = stats["_id"]
+            scored.append(row)
+        scored.sort(key=lambda r: (r["score"], r["plays"]), reverse=True)
+        scored = scored[:size]
+        qb_ids = [r["qb_id"] for r in scored]
+
+        questions = {q["qb_id"]: q for q in qtpm.rec_questions.find(
+            {"qb_id": {"$in": qb_ids}},
+            {"qb_id": 1, "transcript": 1, "answer": 1, "category": 1, "subcategory": 1, "difficulty": 1}
+        )}
+
+        best_rec = {}
+        for audio in qtpm.audio.find(
+                {"qb_id": {"$in": qb_ids}, "recType": "normal", "userId": {"$exists": True, "$ne": None}},
+                {"qb_id": 1, "userId": 1, "upvotes": 1, "downvotes": 1}):
+            current = best_rec.get(audio["qb_id"])
+            if current is None or question_quality.recording_vote_score(audio) > \
+                    question_quality.recording_vote_score(current):
+                best_rec[audio["qb_id"]] = audio
+        usernames = {u["_id"]: u.get("username") for u in qtpm.users.find(
+            {"_id": {"$in": list({a["userId"] for a in best_rec.values()})}}, {"username": 1}
+        )}
+
+        results = []
+        for row in scored:
+            question = questions.get(row["qb_id"])
+            if question is None:  # Stats for a question that has since been removed from the pool
+                continue
+            rec = best_rec.get(row["qb_id"])
+            row.update({
+                "rank": len(results) + 1,
+                "transcript": question.get("transcript", ""),
+                "answer": question.get("answer", ""),
+                "category": question.get("category"),
+                "subcategory": question.get("subcategory"),
+                "difficulty": question.get("difficulty"),
+                "recordedBy": None if rec is None else {
+                    "userId": rec["userId"],
+                    "username": usernames.get(rec["userId"]),
+                    "upvotes": rec.get("upvotes") or 0,
+                    "downvotes": rec.get("downvotes") or 0,
+                },
+            })
+            results.append(row)
+        return {"results": results, "weights": question_quality.WEIGHTS}
 
     @app.route("/validate", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"])
     def check_token():
@@ -2916,7 +3047,8 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         for rec in selected:
             rec_final = {
                 "id": rec["_id"],
-                "vtt": rec["vtt"],
+                # Text-only (QANTA) placeholders store no VTT; /hls/vtt/<id> generates it.
+                "vtt": rec.get("vtt"),
             }
 
             if "oldVtt" in rec:

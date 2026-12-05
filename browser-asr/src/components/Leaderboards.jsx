@@ -11,6 +11,7 @@ import {
 import { useAlert } from 'react-alert';
 import axios from 'axios';
 import LeaderboardMenu from './LeaderboardMenu.jsx';
+import { canSeeQuestionQuality } from '../featureFlags';
 
 // ASSETS
 // import EmojiEventsIcon from '@material-ui/icons/EmojiEvents';
@@ -45,6 +46,51 @@ function User(props) {
 }
 
 
+// single question card (Question Quality board)
+function QuestionRow(props) {
+    const q = props.q;
+    const [open, setOpen] = useState(false);
+    const pct = (x) => (x === null || x === undefined ? "--" : Math.round(x * 100) + "%");
+    const breakdown =
+        "Rating " + pct(q.components.rating) +
+        " · Balance " + pct(q.components.balance) +
+        " · Pyramidality " + pct(q.components.pyramid) +
+        " · Clarity " + pct(q.components.clarity);
+    return (
+        <div class="leaderboards-question-wrapper" onClick={() => setOpen(!open)}>
+            <div class="leaderboards-question-main">
+                <div class="leaderboards-board-user-rank">{q.rank}</div>
+                <div class="leaderboards-question-body">
+                    <div class="leaderboards-question-answer">{q.answer || "(no answer)"}</div>
+                    <div class="leaderboards-question-meta">
+                        {[q.category, q.difficulty].filter(Boolean).join(" · ")}
+                        {" · "}{q.plays} play{q.plays === 1 ? "" : "s"}
+                        {" · "}{q.avgRating !== null ? "★ " + q.avgRating + " (" + q.ratingCount + ")" : "unrated"}
+                        {" · "}Recorded by {q.recordedBy ? (q.recordedBy.username || "unknown user") : "—"}
+                    </div>
+                </div>
+                <div class="leaderboards-board-user-rating">
+                    <Tooltip title={breakdown} position="top" trigger="mouseenter" unmountHTMLWhenHide="true">
+                        {q.score}
+                    </Tooltip>
+                </div>
+            </div>
+            {open &&
+                <div class="leaderboards-question-detail">
+                    <div class="leaderboards-question-transcript">{q.transcript}</div>
+                    <div class="leaderboards-question-meta">
+                        {breakdown}
+                        <br/>
+                        Answered correctly in {pct(q.conversionRate)} of plays
+                        {q.avgCorrectBuzzPos !== null && <> · correct buzzes on average {pct(q.avgCorrectBuzzPos)} of the way through</>}
+                        {q.recordedBy && <> · recording 👍 {q.recordedBy.upvotes} 👎 {q.recordedBy.downvotes}</>}
+                    </div>
+                </div>
+            }
+        </div>
+    );
+}
+
 // topic card
 function Topic(props) {
     return (
@@ -57,7 +103,8 @@ function Topic(props) {
 
 
             <div>
-                {props.rank <= 0 &&
+                {props.badge !== undefined && props.badge}
+                {props.badge === undefined && props.rank <= 0 &&
                     <Tooltip
                         // options
                         title="Not on leaderboard"
@@ -68,7 +115,7 @@ function Topic(props) {
                         --
                     </Tooltip>
                 }
-                {props.rank > 0 &&
+                {props.badge === undefined && props.rank > 0 &&
                     <Tooltip
                         // options
                         title="Your rank"
@@ -107,6 +154,10 @@ function Leaderboards() {
     const [recordingLeaderboards, setRecordingLeaderboards] = useState([]);
     const [recordingEmpty, setRecordingEmpty] = useState(false);
     const [recordingRank, setRecordingRank] = useState(-1);
+
+    // Question Quality leaderboard (unreleased: admins only, see featureFlags.js)
+    const showQuestions = canSeeQuestionQuality(profile);
+    const [questionLeaderboards, setQuestionLeaderboards] = useState([]);
     
     // Get current month
     const months = ["January","February","March","April","May","June","July","August","September","October","November","December"];
@@ -176,6 +227,22 @@ function Leaderboards() {
                 .catch(function () {
                     // No data for this view (e.g. missing monthly archive) — show empty, not "Failed"
                     setRecordingLeaderboards([]);
+                    setScreen("home");
+                    clearTimeout(TO);
+                });
+        } else if(topic === "questions") {
+            setScreen("loading");
+            axios.get(urls['dataflow'] + '/leaderboard/questions', { params: { size: 50, minPlays: 1 } })
+                .then(function (response) {
+                    setQuestionLeaderboards(response.data.results);
+                })
+                .catch(function (error) {
+                    setQuestionLeaderboards([]);
+                    if (error.response && error.response.status === 403) {
+                        alert.error("The question leaderboard is admin-only for now");
+                    }
+                })
+                .finally(function () {
                     setScreen("home");
                     clearTimeout(TO);
                 });
@@ -315,6 +382,28 @@ function Leaderboards() {
                         </div>
                     </div>
                 }
+                {topic === "questions" &&
+                    <div class="leaderboards-board-wrapper">
+                        <div class="leaderboards-board-title">
+                            Question quality (all time)
+                            <div onClick={updateLeaderboards} aria-label="Refresh" title="Refresh" class="leaderboards-update-btn leaderboards-update-btn-hvr-rotate">
+                                <LoopIcon style={{ color: "white", height: "2.5rem" }} />
+                            </div>
+                        </div>
+                        <div class="leaderboards-board-content-wrapper-wrapper">
+                            <div class="leaderboards-board-content-wrapper">
+                                {questionLeaderboards.length === 0 &&
+                                    <div class="leaderboards-board-empty">
+                                        No question stats yet. They build up as games finish and players rate questions.
+                                    </div>
+                                }
+                                {questionLeaderboards.map((q) => (
+                                    <QuestionRow q={q} key={q.qb_id}/>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+                }
                 <div class="leaderboards-topics-content-wrapper">
                     <div class="leaderboards-topics-title">
                         Your ranking
@@ -323,6 +412,9 @@ function Leaderboards() {
                     <div class="leaderboards-topic-list-wrapper">
                         <Topic name="Overall" rank={(rank > 0 ? rank.toString() : "--")} self={"all"} topic={topic} setTopic={setTopic} />
                         <Topic name="Recording" rank={(recordingRank > 0 ? recordingRank.toString() : "--")} self={"recording"} topic={topic} setTopic={setTopic} />
+                        {showQuestions && (!selectedMonth || !selectedYear) &&
+                            <Topic name="Question Quality" badge="admin" self={"questions"} topic={topic} setTopic={setTopic} />
+                        }
                     </div>
                     {(!selectedMonth || !selectedYear) && <div class="leaderboards-archive-btn" onClick={() => {setScreen("archives");}}>
                         <ArchiveIcon/> View Older Leaderboards

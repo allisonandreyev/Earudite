@@ -1,4 +1,5 @@
 # from inference.audio import AudioClassifier
+import re
 import time
 import requests
 import random
@@ -13,9 +14,21 @@ import threading
 # export HLS_os.environ.get("HLS_HANDSHAKE")="Lt\`cw%Y9sg*bJ_~KZ#;|rbfI)nx[r5"
 
 
-# returns the final time of a VTT string passed in
+# returns the final time of a VTT string passed in, in seconds
 def get_final_time(vtt):
-    return float(vtt.split("\n")[-2].split(":")[-1])
+    # The latest cue end anywhere in the VTT. This used to read only the seconds field of the
+    # second-to-last line, so any question longer than a minute (most QANTA readings come close,
+    # and some run to 2.5 minutes) lost its minutes: a 01:12 question got a 12-second clock.
+    ends = re.findall(r"-->\s*((?:\d+:)?\d+:\d+(?:\.\d+)?)", vtt)
+    if not ends:
+        return float(vtt.split("\n")[-2].split(":")[-1])
+    total = 0.0
+    for stamp in ends:
+        seconds = 0.0
+        for part in stamp.split(":"):
+            seconds = seconds * 60 + float(part)
+        total = max(total, seconds)
+    return total
 
 
 def get_minutes_seconds(seconds):
@@ -79,7 +92,9 @@ class Game:
         self.hls_rids = []
         self.hls_tokens = []
         try:
-            params = {"batchSize": self.questions_num * self.rounds_num}
+            params = {"batchSize": self.questions_num * self.rounds_num,
+                      # "audita" (audio clips) or "qanta" (quiz bowl read by TTS) — lobby.QUESTION_SETS
+                      "dataset": lobby.settings.get("question_set", "audita")}
             if self.question_mode == "human":
                 params["humanOnly"] = "1"
             q_response = requests.get(
@@ -189,6 +204,7 @@ class Game:
             # Canonical answer for the question that just ended, held for the whole gap so the
             # client can always reveal it. Empty while a question is still in progress.
             self.current_answer_text = ""
+            self.last_question_idx = None  # flat index of the question that most recently ended
             self.last_answer_meta = None  # {qid, correct, answer, username} of the most recent answer() call
             # Deadline while an answer is being checked against the backend; None otherwise.
             # See _check_answer() for why the buzz timeout has to respect it.
@@ -366,6 +382,13 @@ class Game:
                     or self.prev_answers[-1][0] == 'Answered via classifier'
                 ):
                     self.prev_answers.append([self.current_answer_text, True])
+                # Remember which question just ended: the rating popup appears after the game has
+                # moved on, so in-game feedback must target this one, not the now-current question.
+                self.last_question_idx = ((self.round - 1) * self.questions_num) + self.question - 1
+                # Who read it: the popup only offers "rate the recording" when a person did. Sent now,
+                # before the gamestate that moves the question on, so it is there when the popup opens.
+                self.socketio.emit("questionended", {"reader": self._reader(self.last_question_idx)},
+                                   to=self.gamecode)
                 self.question += 1
                 self.active_gap = [True, time.time()]
                 self.active_question = [False, 0]
@@ -431,7 +454,24 @@ class Game:
             print("Buzzed at: " + str(self.active_buzz[2]))
             return 2
 
-    def _check_answer(self, answer, qid):
+    @staticmethod
+    def _clean_alternatives(alternatives):
+        """The client's n-best transcripts as compact JSON for /answer, or None. Bounded so a client
+        can't make the request huge: at most 6 transcripts of 200 characters."""
+        if not isinstance(alternatives, list):
+            return None
+        out = []
+        for a in alternatives[:6]:
+            if not isinstance(a, dict) or not isinstance(a.get("text"), str) or not a["text"].strip():
+                continue
+            try:
+                conf = max(0.0, min(1.0, float(a.get("conf") or 0)))
+            except (TypeError, ValueError):
+                conf = 0.0
+            out.append({"text": a["text"].strip()[:200], "conf": round(conf, 4)})
+        return json.dumps(out) if out else None
+
+    def _check_answer(self, answer, qid, alternatives=None):
         """
         Ask the backend whether `answer` is correct.
 
@@ -453,7 +493,7 @@ class Game:
             return json.loads(
                 requests.get(
                     os.environ.get("BACKEND_URL") + "/answer",
-                    params={"a": answer, "qid": qid},
+                    params={"a": answer, "qid": qid, **({"alts": alternatives} if alternatives else {})},
                     headers={"Authorization": self.auth_token},
                     timeout=ANSWER_HTTP_TIMEOUT,
                 ).text
@@ -467,7 +507,7 @@ class Game:
             self.answer_in_flight_until = None
 
     # check answer while buzzed
-    def answer(self, username, answer):
+    def answer(self, username, answer, alternatives=None):
         # if game is over, return 0
         if not self.active_buzz[0]:
             return False
@@ -478,7 +518,8 @@ class Game:
         else:
             buzz_start = self.active_buzz[1]  # save before yielding to eventlet
             correct = self._check_answer(
-                answer, self.answering_ids[self.round - 1][self.question - 1]
+                answer, self.answering_ids[self.round - 1][self.question - 1],
+                self._clean_alternatives(alternatives),
             )
             # buzz may have timed out during the HTTP request (gamestate clears active_buzz)
             if not self.active_buzz[0]:
@@ -668,7 +709,10 @@ class Game:
         self.recording_json["settings"]["players"] = self.players
         self.recording_json["date"] = self.date
         self.recording_json["questions"] = [
-            {"id": i[0], "qb_id": i[1]} for i in self.questions
+            # length = seconds on the question clock, so the backend can turn buzz times into
+            # "how far into the question" for the question-quality stats
+            {"id": q[0], "qb_id": q[1], "length": length}
+            for q, length in zip(self.questions, [t for rnd in self.rounds for t in rnd])
         ]
 
         # POST SCORES TO LEADERBOARDS

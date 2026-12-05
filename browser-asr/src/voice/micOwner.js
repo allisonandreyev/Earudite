@@ -19,9 +19,40 @@ import SpeechRecognition from "react-speech-recognition";
 // recognition.lang unless a caller passes a different `language`, and none do — including
 // asr-answering's own startListening({continuous: true}) in speech mode 1.
 export const RECOGNITION_LANGUAGE = "en-US";
+export const MAX_ALTERNATIVES = 5;
+
+// Every result of the current recognizer session, each as its alternatives [{text, conf}], indexed
+// by result index (which restarts at 0 per session). AnswerBox reads it at submit to send the
+// n-best transcripts of the answer. A buzz always restarts the recognizer, so the session holds the
+// answer (plus a trailing "submit"), not the question audio before it.
+let sessionResults = [];
+
+// The current session as up to `max` whole-utterance transcripts, best first. Transcript k takes
+// alternative k of every result (the best one where a result has fewer), and its confidence is the
+// mean of those alternatives' confidences (0 when the recognizer doesn't report one).
+export function sessionHypotheses(max = MAX_ALTERNATIVES) {
+  const results = sessionResults.filter(Boolean);
+  if (!results.length) return [];
+  const depth = Math.min(max, Math.max(...results.map((r) => r.length)));
+  const out = [];
+  for (let k = 0; k < depth; k++) {
+    const parts = results.map((r) => r[Math.min(k, r.length - 1)]);
+    const text = parts.map((p) => p.text.trim()).filter(Boolean).join(" ");
+    const conf = parts.reduce((s, p) => s + (p.conf || 0), 0) / parts.length;
+    if (text && !out.some((h) => h.text.toLowerCase() === text.toLowerCase())) out.push({ text, conf });
+  }
+  return out;
+}
 try {
   const recognition = SpeechRecognition.getRecognition();
-  if (recognition) recognition.lang = RECOGNITION_LANGUAGE;
+  if (recognition) {
+    recognition.lang = RECOGNITION_LANGUAGE;
+    // Ask for the recognizer's runner-up transcripts too (each with a confidence). The answer judge
+    // weighs them (quizzr-server/asr_noise.py, dan_judge.py): the right word is often the
+    // second guess ("copland" behind "copeland"). Only alternative [0] feeds the transcript, so
+    // nothing else changes. Browsers that ignore it (Safari) return one transcript, as before.
+    recognition.maxAlternatives = MAX_ALTERNATIVES;
+  }
 } catch (e) {
   // no Web Speech support in this browser — nothing to configure
 }
@@ -105,6 +136,7 @@ try {
       let final = "";
       for (let i = from; i < results.length; ++i) {
         const alt = results[i][0];
+        sessionResults[i] = Array.from(results[i]).map((a) => ({ text: a.transcript, conf: a.confidence || 0 }));
         if (voiceDebugOn()) {
           console.log("[voice] raw result", i, results[i].isFinal ? "FINAL" : "interim",
             JSON.stringify(alt.transcript), "conf", alt.confidence);
@@ -126,7 +158,7 @@ try {
     // The handler was bound when the manager was built; point the recognizer at the new one.
     recognition.onresult = manager.updateTranscript.bind(manager);
     // Result indexes restart at 0 with each recognizer session.
-    recognition.addEventListener("start", () => { lastFinalOnlyKey = null; });
+    recognition.addEventListener("start", () => { lastFinalOnlyKey = null; sessionResults = []; });
     manager.__earuditeResultPatch = true;
   }
 } catch (e) {

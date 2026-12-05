@@ -1,6 +1,9 @@
 import time
 
 QUESTION_MODES = ("text", "human", "tts")
+# Which pool questions come from: "audita" = the original audio-clip questions, "qanta" = quiz bowl
+# text read aloud by the TTS voice. Mirrors QUESTION_SETS in browser-asr/src/components/Lobby.jsx.
+QUESTION_SETS = ("audita", "qanta")
 
 
 class Lobby:
@@ -18,6 +21,7 @@ class Lobby:
             # "human" = prompt read aloud by a person before the clip, "tts" = read aloud by a
             # computer voice. See QUESTION_MODES.
             "question_mode": "text",
+            "question_set": "audita",  # see QUESTION_SETS
         }
         self.start_time = time.time()
         self.auth_token = auth_token
@@ -52,6 +56,8 @@ class Lobby:
 
             if setting == 'question_mode' and settings[setting] not in QUESTION_MODES:
                 continue  # an unknown mode would reach the HLS server and every client
+            if setting == 'question_set' and settings[setting] not in QUESTION_SETS:
+                continue
             if setting in self.settings:
                 self.settings[setting] = settings[setting]
 

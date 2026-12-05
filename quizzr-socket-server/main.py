@@ -477,7 +477,7 @@ def answer(json, methods=['GET', 'POST']):
     answer_audio = np.concatenate(chunks) if chunks else None
     auth_token = json['auth']
 
-    answered = games[lobby].answer(username, json['answer'])
+    answered = games[lobby].answer(username, json['answer'], json.get('alternatives'))
     if answered is None:
         return  # a duplicate of an answer already being checked; the first one decides
     if not answered:
@@ -491,24 +491,60 @@ def answer(json, methods=['GET', 'POST']):
         eventlet.spawn(_upload_answer_audio, wav_bytes, auth_token, meta)
 
 
-# Socket endpoint for giving vote feedback
+def _rated_question(username):
+    """
+    The game and the [audio_id, qb_id, length] of the question a player is giving feedback on: the one
+    that just ended (the popup shows after the game moves on), or None.
+    """
+    lobby = resolve_lobby(username)
+    if lobby is None or lobby not in games:
+        return None
+    game = games[lobby]
+    idx = getattr(game, "last_question_idx", None)
+    if idx is None or not 0 <= idx < len(game.questions):
+        return None
+    return game.questions[idx]
+
+
+def _forward_feedback(method, path, auth, body=None):
+    try:
+        r = requests.request(method, os.environ.get("BACKEND_URL") + path,
+                             headers={"Authorization": auth}, json=body, timeout=10)
+        if r.status_code >= 400:
+            print(f"Feedback {method} {path} failed: {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"Feedback {method} {path} failed: {e}")
+
+
+# Socket endpoint for giving vote feedback on the recording of the question that just ended
 @socketio.on('feedback')
-def answer(json, methods=['GET', 'POST']):
+def feedback(json, methods=['GET', 'POST']):
     user = get_user(json['auth'])
     username = user['username']
-    lobby = resolve_lobby(user['username'])
-    if lobby is None:
-        emit('alert', ['error', 'You are not in a lobby'])
+    question = _rated_question(username)
+    if question is None:
+        emit('alert', ['error', 'You are not in a game'])
         return
-    vote = json['vote']
-    print(username + " rated a recording " + vote)
-    if lobby in games.keys():
-        game = games[lobby]
-        qid = game.questions[game.question - 1][0]
-        if vote == "good":
-            requests.patch(os.environ.get("BACKEND_URL") + '/upvote/' + qid, headers={"Authorization": json['auth']})
-        if vote == "bad":
-            requests.patch(os.environ.get("BACKEND_URL") + '/downvote/' + qid, headers={"Authorization": json['auth']})
+    game = games[resolve_lobby(username)]
+    if game._reader(game.last_question_idx) != "human":
+        return  # only a person's recording can be rated (the popup doesn't offer it otherwise)
+    vote = json.get('vote')
+    print(username + " rated a recording " + str(vote))
+    if vote in ("good", "bad"):
+        path = ('/upvote/' if vote == "good" else '/downvote/') + question[0]
+        eventlet.spawn(_forward_feedback, "PATCH", path, json['auth'])
+
+
+# Socket endpoint for a 1-5 star rating of the question (not the recording) that just ended
+@socketio.on('ratequestion')
+def ratequestion(json, methods=['GET', 'POST']):
+    user = get_user(json['auth'])
+    question = _rated_question(user['username'])
+    rating = json.get('rating')
+    if question is None or not isinstance(rating, int) or not 1 <= rating <= 5:
+        return
+    print(f"{user['username']} rated question {question[1]}: {rating}/5")
+    eventlet.spawn(_forward_feedback, "PUT", f"/question/{question[1]}/rating", json['auth'], {"rating": rating})
 
 
 # Socket endpoint for Whisper audio answer results

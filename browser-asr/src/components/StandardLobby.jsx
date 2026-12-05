@@ -98,6 +98,7 @@ function StandardLobby() {
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
                 'question_mode': data['question_mode'] || 'text',
+                'question_set': data['question_set'] || 'audita',
             });
             setLobbyCode(data['code']);
         };

@@ -6,7 +6,7 @@ import { useAlert } from "react-alert";
 import { ProgressBar } from "react-bootstrap";
 import * as localWhisper from "../asr/localWhisper";
 import { useSpeechRecognition } from "react-speech-recognition";
-import { claimMic, releaseMic } from "../voice/micOwner";
+import { claimMic, releaseMic, sessionHypotheses } from "../voice/micOwner";
 import LegacyVoiceAnswering from "./LegacyVoiceAnswering.jsx";
 import "../pkg/StackedProgressBar.css";
 import "../styles/AnswerBox.css";
@@ -304,6 +304,10 @@ function AnswerBox(props) {
   const processorRef = useRef(null);
   const buzzerRef = useRef(props.buzzer);
   const answerRef = useRef(props.answer);
+  // The last answer text that came from Web Speech, and the word index it started at. At submit,
+  // if the box still holds exactly that text (the player didn't type over it), the recognizer's
+  // n-best transcripts go to the judge with it. See micOwner.sessionHypotheses.
+  const voiceAnswerRef = useRef({ text: '', from: 0 });
   const actionRef = useRef({});
 
   // WAKE WORD: Web Speech, not whisper.
@@ -406,6 +410,7 @@ function AnswerBox(props) {
     submittedRef.current = true;
     markConsumed();
     const answer = textOverride !== undefined ? textOverride : props.answer;
+    const alternatives = voiceAlternatives(answer);
     // Discard the audio this answer was transcribed from, on EVERY submit path.
     //
     // Only the spoken-"submit" path used to do this. Clicking Submit (or pressing Enter) left the
@@ -416,8 +421,24 @@ function AnswerBox(props) {
     resetLocalBuffer();
     lastLocalTranscribeRef.current = Date.now();
     if (socketRef.current) socketRef.current.emit('reset_audio_stream', {});
-    props.submit(answer);
+    props.submit(answer, alternatives);
     props.setAnswer("");
+  }
+
+  // The recognizer's alternative transcripts of this answer, cleaned the same way as the answer
+  // itself (words before the answer start and the "submit" keyword removed). Empty when the answer
+  // was typed or edited by hand, or the browser gives no alternatives.
+  function voiceAlternatives(answer) {
+    const norm = (t) => speechTokens(t).map(normToken).filter(Boolean).join(' ');
+    const v = voiceAnswerRef.current;
+    if (!answer || !v.text || norm(answer) !== norm(v.text)) return [];
+    const out = [];
+    for (const h of sessionHypotheses()) {
+      const tokens = speechTokens(h.text);
+      const { cleaned } = processTranscription(tokens.slice(Math.min(v.from, tokens.length)).join(' '));
+      if (cleaned && !out.some((o) => norm(o.text) === norm(cleaned))) out.push({ text: cleaned, conf: h.conf });
+    }
+    return out;
   }
 
   // Detect the spoken "submit" keyword at the end of an answer and strip it plus anything after
@@ -611,6 +632,7 @@ function AnswerBox(props) {
     submittedRef.current = false;
     buzzSentAtRef.current = 0;
     pausedForBuzzRef.current = false;
+    voiceAnswerRef.current = { text: '', from: 0 };
     if (!(props.buzzer && props.buzzer === username && phaseMarkedRef.current)) markConsumed();
     phaseMarkedRef.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -627,6 +649,7 @@ function AnswerBox(props) {
       // as you talk.
       const { cleaned, hasSubmit } = processTranscription(tokens.slice(from).join(' '));
       if (voiceDebug()) console.log('[voice] answer', JSON.stringify(cleaned), '| submit:', hasSubmit);
+      voiceAnswerRef.current = { text: cleaned, from };
       props.setAnswer(cleaned);
       if (hasSubmit) actionRef.current.submit1(cleaned);
       return;

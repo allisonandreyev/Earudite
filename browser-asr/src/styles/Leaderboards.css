@@ -218,3 +218,46 @@
     border-radius: 0.5rem;
     align-items: center;
 }
+/* Question Quality board */
+.leaderboards-question-wrapper {
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  padding: 0.5rem 1rem 0.5rem 0;
+  border: 1px solid lightgrey;
+  border-radius: 0.5rem;
+  margin: 1rem;
+}
+
+.leaderboards-question-main {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.leaderboards-question-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.leaderboards-question-answer {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.leaderboards-question-meta {
+  font-size: 0.85rem;
+  opacity: 0.7;
+}
+
+.leaderboards-question-detail {
+  margin: 0.5rem 0 0.25rem 2.5rem;
+}
+
+.leaderboards-question-transcript {
+  font-size: 0.9rem;
+  line-height: 1.4;
+  margin-bottom: 0.4rem;
+}

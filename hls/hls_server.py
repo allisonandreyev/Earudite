@@ -313,6 +313,83 @@ def find_human_reading(qid: str, qb_id: int | None, output_dir: str) -> str | No
     return None
 
 
+def text_only_question(qid: str, qb_id: int | None):
+    """
+    (is_text_only, transcript) for this stream's question.
+
+    Text-only questions (the QANTA quiz bowl import, quizzr-server/maintenance/import_qanta.py) have
+    no dataset clip: the reading of the question IS the question audio. They are marked
+    `textOnly: True` on both the question and its placeholder Audio document.
+    """
+    if _rec_questions_col is None:
+        return False, ""
+    try:
+        if qb_id is None and _audio_col is not None:
+            doc = _audio_col.find_one({"_id": qid}, {"qb_id": 1})
+            qb_id = doc.get("qb_id") if doc else None
+        if qb_id is None:
+            return False, ""
+        q = _rec_questions_col.find_one({"qb_id": qb_id}, {"textOnly": 1, "transcript": 1})
+        if q and q.get("textOnly"):
+            return True, q.get("transcript") or ""
+    except Exception as e:
+        print(f"[HLS] Text-only lookup failed for {qid}: {e}")
+    return False, ""
+
+
+def spoken_text(transcript: str) -> str:
+    """A quiz bowl question as it should be read aloud: no markup, no power marks, and the "FTP" /
+    "For 10 points" giveaway said the way a moderator says it. Not truncated, unlike reading_text:
+    here the reading is the whole question."""
+    text = re.sub(r"<[^>]*>", " ", transcript)
+    text = re.sub(r"[\(\[]\s*\*\s*[\)\]]", " ", text)
+    text = re.sub(r"\b(?:FTP|ftp)\b,?", "For ten points,", text)
+    text = re.sub(r"\b[Ff]or 10 points\b", "For ten points", text)
+    text = re.sub(r"\b[Ff]or 15 points\b", "For fifteen points", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def prepare_text_only_stream(mode: str, qid: str, qb_id: int | None, transcript: str,
+                             output_dir: str, vtt_text: str | None):
+    """
+    Build the stream for a text-only question: a reading of the whole question is the audio.
+
+    Every mode gets a reading — that is what makes these questions playable at all. "human" uses a
+    person's recording when one exists; everything else (and "human" without one) uses Piper.
+    Text mode still shows the text, revealed sentence by sentence as the voice reaches it.
+
+    Returns (got_audio, lead, reader). `lead` is the clock correction: the stored VTT is sized from
+    an estimated reading rate (quizzr-server/qanta_text.py), game.py has already put that estimate on
+    the question clock, and adds `lead` to it — so lead = real reading length - estimate, and may be
+    negative.
+    """
+    reading_path, reader = None, None
+    if mode == "human":
+        reading_path = find_human_reading(qid, qb_id, output_dir)
+        reader = "human" if reading_path else None
+    if not reading_path:
+        reading_path = make_tts_reading(spoken_text(transcript), output_dir)
+        reader = "tts" if reading_path else None
+    if not reading_path:
+        return False, 0.0, None
+
+    dur = get_audio_duration(reading_path)
+    if dur <= 0:
+        print(f"[HLS] Reading for {qid} has no measurable duration")
+        return False, 0.0, None
+    transcode_to_hls(reading_path, output_dir)
+
+    estimate = vtt_duration(vtt_text) if vtt_text else 0.0
+    if vtt_text and estimate > 0:
+        # Stretch the per-sentence cues so each appears as the voice reaches it.
+        with open(os.path.join(output_dir, "subtitle.vtt"), "w") as f:
+            f.write(rescale_vtt(vtt_text, estimate, dur))
+        with open(os.path.join(output_dir, "subtitle.m3u8"), "w") as f:
+            f.write(build_subtitle_m3u8(dur))
+    print(f"[HLS] {reader} reading is the audio for text-only {qid}: {dur:.1f}s (estimated {estimate:.1f}s)")
+    return True, dur - estimate, reader
+
+
 def prepare_reading(mode: str, qid: str, qb_id: int | None, question_text: str, output_dir: str):
     """Returns (path, reader). A human reading falls back to the computer voice when nobody has
     recorded the question yet, so a "human" game never plays a question with no reading at all."""
@@ -362,6 +439,28 @@ def download_and_transcode(qid: str, output_dir: str, qb_id: int | None = None,
                 if line:
                     cue_lines.append(line)
         question_text = "\n".join(cue_lines)
+
+    # Text-only (QANTA) question: no clip exists, so the reading is the whole stream.
+    is_text_only, transcript = text_only_question(qid, qb_id)
+    if is_text_only:
+        try:
+            got_audio, lead, reader = prepare_text_only_stream(
+                mode, qid, qb_id, transcript or question_text.replace("\n", " "), output_dir,
+                fixed if has_subtitles else None)
+        except Exception as e:
+            print(f"[HLS] Text-only stream failed for {qid}: {e}")
+            got_audio, lead, reader = False, 0.0, None
+        if not got_audio:
+            # No voice available: play silence for the estimated reading time; game.py then shows
+            # the text, since no reader was reported.
+            print(f"[HLS] Using silent audio for text-only {qid}")
+            try:
+                make_silent_hls(duration, output_dir)
+            except Exception as e:
+                print(f"[HLS] Silent audio failed for {qid}: {e}")
+        with open(os.path.join(output_dir, "index.m3u8"), "w") as f:
+            f.write(build_master_m3u8(has_subtitles))
+        return {"lead": round(lead, 3), "reader": reader}
 
     reading_path, reader = prepare_reading(mode, qid, qb_id, question_text, output_dir)
     lead = 0.0
@@ -423,6 +522,20 @@ def download_and_transcode(qid: str, output_dir: str, qb_id: int | None = None,
 
     # The stored VTT carries a placeholder duration (the importer cannot know clip lengths without
     # downloading all 9,686 files), so stretch the single cue over the clip's real duration.
+    # The game's question clock comes from that same placeholder VTT (30 s), so a longer clip used
+    # to be cut off by the clock (a 39 s clip got 30 s). clip_extra is the shortfall, reported to the
+    # game on top of the reading's lead. Never negative: a short clip keeps the time players are
+    # used to for thinking after it ends.
+    clip_extra = 0.0
+    if used_dataset:
+        try:
+            placeholder = vtt_duration(fixed) if has_subtitles else 0.0
+            clip_extra = max(0.0, get_audio_duration(audio_path) - placeholder) if placeholder > 0 else 0.0
+            if clip_extra:
+                print(f"[HLS] Clip for {qid} runs {clip_extra:.1f}s past its placeholder VTT; extending the clock")
+        except Exception as e:
+            print(f"[HLS] Clip length check failed for {qid}: {e}")
+
     if used_dataset and has_subtitles:
         try:
             audio_dur = get_audio_duration(audio_path) + lead
@@ -475,7 +588,7 @@ def download_and_transcode(qid: str, output_dir: str, qb_id: int | None = None,
     # A reading only counts if it made it into the stream.
     if not got_audio:
         lead, reader = 0.0, None
-    return {"lead": round(lead, 3), "reader": reader}
+    return {"lead": round(lead + clip_extra, 3), "reader": reader}
 
 
 # --- API endpoints ---
