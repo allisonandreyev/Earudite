@@ -13,7 +13,7 @@ export const SCREENS = {
   HOME: 2,
   PLAY: 3,
   RECORD: 4,
-  LEADERBOARDS: 5,   // rendered as a tab of the Play page
+  LEADERBOARDS: 5,   // dedicated leaderboard page
   GAME: 6,
   TUTORIAL: 8,
   SETTINGS: 10,

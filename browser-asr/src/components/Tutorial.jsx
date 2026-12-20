@@ -1,207 +1,658 @@
-import '../styles/Tutorial.css';
-import { useEffect, useRef, useState } from "react";
-import { SCREEN, PREVSCREEN, INTERFACE_NAME } from '../store';
-import { useVoiceCommands } from '../voice/registry';
-import { useRecoilValue, useSetRecoilState } from "recoil";
-import MicIcon from '@material-ui/icons/Mic';
-import VolumeUpIcon from '@material-ui/icons/VolumeUp';
-import CheckIcon from '@material-ui/icons/Check';
+import "../styles/Tutorial.css";
+import TutorialPractice from "./TutorialPractice";
 
-// localStorage key: set once a player has seen (or skipped) the demo, so the Play page only opens
-// it by itself on their first visit.
-export const TUTORIAL_SEEN_KEY = 'earudite_tutorial_seen';
+import { useEffect, useRef, useState } from "react";
+import { SCREEN, PREVSCREEN, INTERFACE_NAME } from "../store";
+import { useRecoilValue, useSetRecoilState } from "recoil";
+import { useVoiceCommands } from "../voice/registry";
+import { suspendMic, resumeMic } from "../voice/micOwner";
+
+export const TUTORIAL_SEEN_KEY = "earudite_tutorial_seen";
+
+const BASE = "/assets/tutorial";
+const MIC_OWNER = "tutorial-media";
 
 export function markTutorialSeen() {
-    try { window.localStorage.setItem(TUTORIAL_SEEN_KEY, '1'); } catch (e) { /* private mode */ }
+    try {
+        window.localStorage.setItem(TUTORIAL_SEEN_KEY, "1");
+    } catch (e) {}
 }
 
 export function tutorialSeen() {
-    try { return window.localStorage.getItem(TUTORIAL_SEEN_KEY) === '1'; } catch (e) { return true; }
-}
-
-// One turn of the game, acted out in about 30 seconds. Each step drives the mock game card below
-// it: `say` is what the player speaks, `typed` what has reached the answer box, and so on.
-const STEPS = [
-    {
-        ms: 5000,
-        title: "Listen to the question",
-        text: "Each question is an audio clip plus a short prompt. Listen and work out the answer.",
-        playing: true,
-    },
-    {
-        ms: 6000,
-        title: "Say “buzz” to buzz in",
-        text: "As soon as you know it, say “buzz”. You can also press Space, click Buzz, or press the play/pause button on your earbuds.",
-        say: "buzz",
-        buzzed: true,
-    },
-    {
-        ms: 6000,
-        title: "Say your answer",
-        text: "Speak your answer. It shows up in the answer box, and you can fix it by typing.",
-        say: "beethoven",
-        buzzed: true,
-        typed: "beethoven",
-    },
-    {
-        ms: 5000,
-        title: "Say “submit”",
-        text: "Say “submit”, press Enter, or press your earbuds' button again to lock it in.",
-        say: "submit",
-        buzzed: true,
-        typed: "beethoven",
-    },
-    {
-        ms: 5000,
-        title: "Score points",
-        text: "A right answer scores +10 points. A wrong one (or running out of time) costs 5, and the clip carries on for everyone else.",
-        buzzed: true,
-        typed: "beethoven",
-        correct: true,
-    },
-    {
-        ms: 4000,
-        title: "You're ready",
-        text: "Hit Quick Play to jump straight in, or Create Lobby to play with friends. Headphones help the mic hear you over the clip.",
-        done: true,
-    },
-];
-const TOTAL_MS = STEPS.reduce((n, s) => n + s.ms, 0);
-const TICK_MS = 100;
-
-function stepAt(elapsed) {
-    let t = elapsed;
-    for (let i = 0; i < STEPS.length; i++) {
-        if (t < STEPS[i].ms) return [i, t / STEPS[i].ms];
-        t -= STEPS[i].ms;
+    try {
+        return window.localStorage.getItem(TUTORIAL_SEEN_KEY) === "1";
+    } catch (e) {
+        return true;
     }
-    return [STEPS.length - 1, 1];
 }
 
-function startOf(index) {
-    return STEPS.slice(0, index).reduce((n, s) => n + s.ms, 0);
+function formatTime(seconds) {
+    const value = Math.floor(Number(seconds) || 0);
+    return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
 }
 
-function MockGame({ step, frac }) {
-    // The answer appears letter by letter while it is being "spoken".
-    const typed = step.typed
-        ? (step.say === step.typed ? step.typed.slice(0, Math.ceil(step.typed.length * Math.min(1, frac * 1.6))) : step.typed)
-        : "";
-    return (
-        <div className="tutorial-mock">
-            <div className="tutorial-mock-top">
-                <span>Question 1 of 5</span>
-                <span className="tutorial-mock-score">{step.correct ? "10" : "0"} pts</span>
-            </div>
-            <div className="tutorial-mock-prompt">
-                <div className={"tutorial-mock-wave " + (step.playing ? "tutorial-mock-wave-on" : "")}>
-                    {Array.from({ length: 14 }).map((_, i) => <span key={i} style={{ animationDelay: `${(i % 7) * 0.09}s` }} />)}
-                </div>
-                <div className="tutorial-mock-prompt-text">
-                    <VolumeUpIcon style={{ fontSize: "1.1rem", verticalAlign: "middle", marginRight: "0.3rem" }} />
-                    Name the composer of this piece.
-                </div>
-            </div>
-            <div className="tutorial-mock-answer-row">
-                <div className={"tutorial-mock-buzz " + (step.buzzed ? "tutorial-mock-buzz-on" : "")}>
-                    {step.buzzed ? "BUZZED" : "BUZZ"}
-                </div>
-                <div className={"tutorial-mock-answer " + (step.buzzed ? "tutorial-mock-answer-on" : "")}>
-                    {typed || <span className="tutorial-mock-placeholder">{step.buzzed ? "Speak your answer…" : "Buzz in first"}</span>}
-                </div>
-            </div>
-            <div className="tutorial-mock-footer">
-                {step.say && (
-                    <div className="tutorial-mock-say" key={step.say}>
-                        <MicIcon style={{ fontSize: "1.1rem" }} /> “{step.say}”
-                    </div>
-                )}
-                {step.correct && (
-                    <div className="tutorial-mock-correct">
-                        <CheckIcon style={{ fontSize: "1.1rem" }} /> Correct! +10
-                    </div>
-                )}
-            </div>
-        </div>
-    );
-}
-
-// The animated demo. `onClose` makes it an overlay (Play page); without it, it is the full
-// Tutorial screen and Exit returns to wherever the player came from.
 function Tutorial({ onClose }) {
-    const [elapsed, setElapsed] = useState(0);
-    const [paused, setPaused] = useState(false);
+
+    const [chapters, setChapters] = useState([]);
+    const [index, setIndex] = useState(0);
+    const [completed, setCompleted] = useState([]);
+    const [autoNext, setAutoNext] = useState(true);
+    const [started, setStarted] = useState(false);
+    const [finished, setFinished] = useState(false);
+    const [showTranscript, setShowTranscript] = useState(false);
+    const [error, setError] = useState("");
+    const [playing, setPlaying] = useState(false);
+
+    const rootRef = useRef(null);
+    const videoRef = useRef(null);
+    const resumeTimerRef = useRef(null);
+    const autoPlayRef = useRef(false);
+    const activeMediaRef = useRef(null);
+
     const setScreen = useSetRecoilState(SCREEN);
     const prevScreen = useRecoilValue(PREVSCREEN);
     const interfaceName = useRecoilValue(INTERFACE_NAME);
-    const timerRef = useRef(null);
+
+    const chapter = chapters[index];
 
     useEffect(() => {
-        if (paused) return undefined;
-        timerRef.current = setInterval(() => {
-            setElapsed((e) => Math.min(TOTAL_MS, e + TICK_MS));
-        }, TICK_MS);
-        return () => clearInterval(timerRef.current);
-    }, [paused]);
+        let disposed = false;
 
-    const finished = elapsed >= TOTAL_MS;
-    const [index, frac] = stepAt(elapsed);
-    const step = STEPS[index];
+        fetch(`${BASE}/chapters.json`)
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error("Could not load tutorial chapters.");
+                }
+                return response.json();
+            })
+            .then(data => {
+                if (!disposed) setChapters(data);
+            })
+            .catch(() => {
+                if (!disposed) {
+                    setError("The tutorial could not be loaded. Please refresh.");
+                }
+            });
+
+        return () => {
+            disposed = true;
+        };
+    }, []);
+
+    function releaseMicrophone(delay = 400) {
+        clearTimeout(resumeTimerRef.current);
+
+        resumeTimerRef.current = setTimeout(() => {
+            resumeMic(MIC_OWNER);
+        }, delay);
+    }
+
+    function pauseAllMedia() {
+        const root = rootRef.current;
+
+        if (root) {
+            root.querySelectorAll("video, audio").forEach(media => {
+                media.pause();
+            });
+        }
+
+        activeMediaRef.current = null;
+        setPlaying(false);
+        releaseMicrophone();
+    }
+
+    function handleMediaPlay(event) {
+        window.dispatchEvent(
+            new Event("earudite-tutorial-media-start")
+        );
+
+        const media = event.currentTarget;
+        const root = rootRef.current;
+
+        clearTimeout(resumeTimerRef.current);
+        suspendMic(MIC_OWNER);
+
+        activeMediaRef.current = media;
+
+        if (root) {
+            root.querySelectorAll("video, audio").forEach(other => {
+                if (other !== media) other.pause();
+            });
+        }
+
+        setPlaying(true);
+    }
+
+    function handleMediaPause(event) {
+        if (activeMediaRef.current !== event.currentTarget) return;
+
+        activeMediaRef.current = null;
+        setPlaying(false);
+        releaseMicrophone();
+    }
+
+    useEffect(() => {
+        return () => {
+            clearTimeout(resumeTimerRef.current);
+
+            if (activeMediaRef.current) {
+                activeMediaRef.current.pause();
+            }
+
+            resumeMic(MIC_OWNER);
+        };
+    }, []);
+
+    function go(nextIndex, autoplay = false) {
+        if (!chapters.length) return;
+
+        pauseAllMedia();
+
+        autoPlayRef.current = autoplay;
+
+        setFinished(false);
+        setStarted(true);
+
+        setIndex(
+            Math.max(0, Math.min(chapters.length - 1, nextIndex))
+        );
+    }
+
+    useEffect(() => {
+        if (!started || !autoPlayRef.current) return;
+
+        autoPlayRef.current = false;
+
+        const video = videoRef.current;
+
+        if (video) {
+            clearTimeout(resumeTimerRef.current);
+            suspendMic(MIC_OWNER);
+
+            video.play().catch(() => {
+                setPlaying(false);
+                releaseMicrophone();
+            });
+        }
+
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [index, started]);
+
+    function startTutorial() {
+        setStarted(true);
+        autoPlayRef.current = true;
+    }
+
+    function next() {
+        if (index >= chapters.length - 1) {
+            pauseAllMedia();
+            setFinished(true);
+        } else {
+            go(index + 1);
+        }
+    }
+
+    function handleChapterEnd(event) {
+        handleMediaPause(event);
+
+        setCompleted(previous => (
+            previous.includes(index)
+                ? previous
+                : [...previous, index]
+        ));
+
+        if (index >= chapters.length - 1) {
+            setFinished(true);
+            return;
+        }
+
+        if (autoNext) {
+            go(index + 1, true);
+        }
+    }
+
+    function replayChapter() {
+        const video = videoRef.current;
+
+        if (!video) return;
+
+        pauseAllMedia();
+
+        video.currentTime = 0;
+
+        clearTimeout(resumeTimerRef.current);
+        suspendMic(MIC_OWNER);
+
+        video.play().catch(() => releaseMicrophone());
+    }
+
+    function togglePlayback() {
+        const video = videoRef.current;
+
+        if (!started) {
+            startTutorial();
+            return;
+        }
+
+        if (!video) return;
+
+        if (video.paused) {
+            clearTimeout(resumeTimerRef.current);
+            suspendMic(MIC_OWNER);
+
+            video.play().catch(() => releaseMicrophone());
+        } else {
+            video.pause();
+        }
+    }
 
     function exit() {
+        pauseAllMedia();
+
+        clearTimeout(resumeTimerRef.current);
+        resumeMic(MIC_OWNER);
+
         markTutorialSeen();
+
         if (onClose) onClose();
         else setScreen(prevScreen);
     }
-    function go(i) {
-        setElapsed(startOf(Math.max(0, Math.min(STEPS.length - 1, i))));
-    }
-    function replay() {
-        setElapsed(0);
-        setPaused(false);
-    }
 
-    useVoiceCommands('tutorial', [
-        { id: 'tutorial.next', label: 'Next step', phrases: ['next step', 'next'], run: () => go(index + 1) },
-        { id: 'tutorial.prev', label: 'Previous step', phrases: ['previous step', 'previous', 'go back', 'back'], run: () => go(index - 1) },
-        { id: 'tutorial.replay', label: 'Replay tutorial', phrases: ['replay', 'watch again', 'restart'], run: replay },
-        { id: 'tutorial.exit', label: 'Close tutorial', phrases: ['close tutorial', 'exit tutorial', 'skip tutorial', 'done', 'exit'], run: exit },
+    useVoiceCommands("tutorial", [
+        {
+            id: "tutorial.start",
+            label: "Start tutorial",
+            phrases: ["start tutorial", "play tutorial"],
+            run: startTutorial
+        },
+        {
+            id: "tutorial.next",
+            label: "Next chapter",
+            phrases: ["next chapter", "next step", "next"],
+            run: next
+        },
+        {
+            id: "tutorial.previous",
+            label: "Previous chapter",
+            phrases: ["previous chapter", "previous step", "go back"],
+            run: () => go(index - 1)
+        },
+        {
+            id: "tutorial.repeat",
+            label: "Repeat chapter",
+            phrases: ["repeat chapter", "replay chapter", "repeat"],
+            run: replayChapter
+        },
+        {
+            id: "tutorial.play",
+            label: "Play chapter",
+            phrases: ["play chapter", "resume tutorial"],
+            run: togglePlayback
+        },
+        {
+            id: "tutorial.exit",
+            label: "Exit tutorial",
+            phrases: ["skip tutorial", "close tutorial", "exit tutorial"],
+            run: exit
+        }
     ]);
 
+    const totalDuration = chapters.reduce(
+        (sum, item) => sum + item.duration,
+        0
+    );
+
     const body = (
-        <div className="tutorial-wrapper">
-            <div className="tutorial-header">
-                <div className="tutorial-heading">How to play {interfaceName}</div>
-                <div className="tutorial-close" onClick={exit} title="Close">{finished ? "Done" : "Skip"}</div>
-            </div>
-            <div className="tutorial-progress">
-                {STEPS.map((s, i) => (
-                    <div key={i} className="tutorial-progress-seg" onClick={() => go(i)} title={s.title}>
-                        <div className="tutorial-progress-fill" style={{ width: `${i < index ? 100 : i === index ? Math.round(frac * 100) : 0}%` }} />
+        <section
+            className="tutorial-v2"
+            ref={rootRef}
+            aria-label="How to play tutorial"
+        >
+
+            <header className="tutorial-v2-header">
+                <div>
+                    <div className="tutorial-v2-eyebrow">
+                        GETTING STARTED
                     </div>
-                ))}
-            </div>
-            <MockGame step={step} frac={frac} />
-            <div className="tutorial-caption">
-                <div className="tutorial-caption-title">{index + 1}. {step.title}</div>
-                <div className="tutorial-caption-text">{step.text}</div>
-            </div>
-            <div className="tutorial-controls">
-                <div className="tutorial-btn" onClick={() => go(index - 1)}>Back</div>
-                {finished
-                    ? <div className="tutorial-btn" onClick={replay}>Watch again</div>
-                    : <div className="tutorial-btn" onClick={() => setPaused((p) => !p)}>{paused ? "Play" : "Pause"}</div>}
-                {finished
-                    ? <div className="tutorial-btn tutorial-btn-primary" onClick={exit}>Let's play</div>
-                    : <div className="tutorial-btn" onClick={() => go(index + 1)}>Next</div>}
-            </div>
-        </div>
+
+                    <h1>How to play {interfaceName}</h1>
+
+                    <p>Listen. Buzz. Answer.</p>
+                </div>
+
+                <button
+                    className="tutorial-v2-secondary"
+                    onClick={exit}
+                >
+                    {finished ? "Done" : "Skip tutorial"}
+                </button>
+            </header>
+
+            {error && (
+                <div role="alert" className="tutorial-v2-error">
+                    {error}
+                </div>
+            )}
+
+            {!error && !chapter && (
+                <p>Loading tutorial...</p>
+            )}
+
+            {chapter && (
+                <>
+                    <div className="tutorial-v2-progress-label">
+                        <span>
+                            Chapter {index + 1} of {chapters.length}
+                        </span>
+
+                        <span>
+                            {completed.length} completed
+                        </span>
+                    </div>
+
+                    <div className="tutorial-v2-progress">
+                        {chapters.map((item, i) => (
+                            <button
+                                key={item.id}
+                                aria-label={item.title}
+                                title={item.title}
+                                className={
+                                    completed.includes(i)
+                                        ? "is-complete"
+                                        : i === index
+                                            ? "is-current"
+                                            : ""
+                                }
+                                onClick={() => go(i)}
+                            />
+                        ))}
+                    </div>
+
+                    <div className="tutorial-v2-layout">
+
+                        <main className="tutorial-v2-main">
+
+                            {!started ? (
+                                <div className="tutorial-v2-cover">
+                                    <div className="tutorial-v2-cover-brand">
+                                        earudite.
+                                    </div>
+
+                                    <div
+                                        className="tutorial-v2-wave"
+                                        aria-hidden="true"
+                                    >
+                                        {Array.from(
+                                            { length: 35 },
+                                            (_, i) => (
+                                                <span
+                                                    key={i}
+                                                    style={{
+                                                        height: `${
+                                                            12 + Math.abs(
+                                                                Math.sin(i * 1.31) *
+                                                                Math.cos(i * 0.23)
+                                                            ) * 70
+                                                        }px`
+                                                    }}
+                                                />
+                                            )
+                                        )}
+                                    </div>
+
+                                    <h2>Listen. Buzz. Answer.</h2>
+
+                                    <p>
+                                        Learn to play with your voice,
+                                        keyboard, or mouse.
+                                    </p>
+
+                                    <button
+                                        className="tutorial-v2-primary"
+                                        onClick={startTutorial}
+                                    >
+                                        ▶ Start tutorial
+                                    </button>
+
+                                    <small>
+                                        {formatTime(totalDuration)} of video
+                                        · {chapters.length} chapters
+                                    </small>
+                                </div>
+                            ) : (
+                                <video
+                                    key={chapter.id}
+                                    ref={videoRef}
+                                    className="tutorial-v2-video"
+                                    src={chapter.video}
+                                    controls
+                                    playsInline
+                                    preload="metadata"
+                                    onPlay={handleMediaPlay}
+                                    onPause={handleMediaPause}
+                                    onEnded={handleChapterEnd}
+                                    onError={handleMediaPause}
+                                >
+                                    <track
+                                        kind="captions"
+                                        src={chapter.captions}
+                                        srcLang="en"
+                                        label="English"
+                                        default
+                                    />
+                                    Your browser does not support video.
+                                </video>
+                            )}
+
+                            <div className="tutorial-v2-chapter-heading">
+                                <h2>{chapter.title}</h2>
+                                <span>
+                                    {formatTime(chapter.duration)}
+                                </span>
+                            </div>
+
+                            <div className="tutorial-v2-navigation">
+                                <button
+                                    className="tutorial-v2-secondary"
+                                    disabled={index === 0}
+                                    onClick={() => go(index - 1)}
+                                >
+                                    ← Previous
+                                </button>
+
+                                <button
+                                    className="tutorial-v2-secondary"
+                                    disabled={!started}
+                                    onClick={replayChapter}
+                                >
+                                    Replay
+                                </button>
+
+                                <button
+                                    className="tutorial-v2-primary"
+                                    onClick={next}
+                                >
+                                    {index === chapters.length - 1
+                                        ? "Finish"
+                                        : "Next →"}
+                                </button>
+                            </div>
+
+                            <label className="tutorial-v2-autoplay">
+                                <input
+                                    type="checkbox"
+                                    checked={autoNext}
+                                    onChange={event =>
+                                        setAutoNext(event.target.checked)
+                                    }
+                                />
+                                Automatically play next chapter
+                            </label>
+
+                            <div className="tutorial-v2-transcript">
+                                <button
+                                    className="tutorial-v2-text-button"
+                                    aria-expanded={showTranscript}
+                                    onClick={() =>
+                                        setShowTranscript(value => !value)
+                                    }
+                                >
+                                    {showTranscript
+                                        ? "Hide transcript"
+                                        : "Show transcript"}
+                                </button>
+
+                                {showTranscript && (
+                                    <p>{chapter.narration}</p>
+                                )}
+                            </div>
+
+                            {index === 1 && (
+                                <div className="tutorial-v2-examples">
+                                    <h3>Hear the difference</h3>
+
+                                    <div className="tutorial-v2-example">
+                                        <strong>Audio Trivia</strong>
+
+                                        <p>
+                                            What object is making this sound?
+                                            Hear the question followed by
+                                            the original audio clip.
+                                        </p>
+
+                                        <audio
+                                            controls
+                                            preload="none"
+                                            src={`${BASE}/practice_computer_question.mp3`}
+                                            onPlay={handleMediaPlay}
+                                            onPause={handleMediaPause}
+                                            onEnded={handleMediaPause}
+                                            onError={handleMediaPause}
+                                        />
+                                    </div>
+
+                                    <div className="tutorial-v2-example">
+                                        <strong>Text Trivia</strong>
+
+                                        <p>
+                                            Which planet is known as
+                                            the Red Planet?
+                                            Hear the question without
+                                            an additional audio clip.
+                                        </p>
+
+                                        <audio
+                                            controls
+                                            preload="none"
+                                            src={`${BASE}/practice_text_question.mp3`}
+                                            onPlay={handleMediaPlay}
+                                            onPause={handleMediaPause}
+                                            onEnded={handleMediaPause}
+                                            onError={handleMediaPause}
+                                        />
+                                    </div>
+
+                                    <div className="tutorial-v2-example">
+                                        <strong>Mixed Trivia</strong>
+
+                                        <p>
+                                            Play both types of questions
+                                            in the same game. Choose
+                                            separate audio and text categories.
+                                        </p>
+                                    </div>
+                                </div>
+                            )}
+
+                            {index === 7 && (
+                                <div className="tutorial-v2-practice">
+                                    <h3>Practice question</h3>
+
+                                    <p>
+                                        Learn the controls in a separate,
+                                        unscored exercise.
+                                    </p>
+
+                                    <TutorialPractice
+                                        pauseTutorialMedia={pauseAllMedia}
+                                    />
+                                </div>
+                            )}
+
+                            {finished && (
+                                <div className="tutorial-v2-finished">
+                                    <h2>You're ready to play!</h2>
+
+                                    <p>
+                                        Put on your headphones and try
+                                        your first game.
+                                    </p>
+
+                                    <button
+                                        className="tutorial-v2-primary"
+                                        onClick={exit}
+                                    >
+                                        Let's play →
+                                    </button>
+                                </div>
+                            )}
+
+                        </main>
+
+                        <aside className="tutorial-v2-chapters">
+                            <h3>Chapters</h3>
+
+                            {chapters.map((item, i) => (
+                                <button
+                                    key={item.id}
+                                    aria-current={index === i ? "step" : undefined}
+                                    className={
+                                        "tutorial-v2-chapter " +
+                                        (index === i ? "active" : "")
+                                    }
+                                    onClick={() => go(i)}
+                                >
+                                    <span className="tutorial-v2-chapter-number">
+                                        {completed.includes(i)
+                                            ? "✓"
+                                            : String(i + 1).padStart(2, "0")}
+                                    </span>
+
+                                    <span className="tutorial-v2-chapter-title">
+                                        {item.title}
+                                    </span>
+
+                                    <span className="tutorial-v2-duration">
+                                        {formatTime(item.duration)}
+                                    </span>
+                                </button>
+                            ))}
+                        </aside>
+
+                    </div>
+
+                    <footer className="tutorial-v2-hint">
+                        {playing
+                            ? "Microphone paused during media playback."
+                            : "With voice navigation enabled, say “Next chapter”, “Repeat chapter”, or “Skip tutorial”."}
+                    </footer>
+                </>
+            )}
+        </section>
     );
 
     if (!onClose) return body;
+
     return (
-        <div className="tutorial-overlay" onClick={(e) => { if (e.target === e.currentTarget) exit(); }}>
-            <div className="tutorial-overlay-card">{body}</div>
+        <div
+            className="tutorial-v2-overlay"
+            onClick={event => {
+                if (event.target === event.currentTarget) exit();
+            }}
+        >
+            <div className="tutorial-v2-overlay-card">
+                {body}
+            </div>
         </div>
     );
 }

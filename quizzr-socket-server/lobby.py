@@ -1,10 +1,55 @@
 import time
 
-QUESTION_MODES = ("text", "human", "tts")
-# Which pool questions come from: "audita" = the original audio-clip questions, "qanta" = quiz bowl
-# text read aloud by the TTS voice. Mirrors QUESTION_SETS in browser-asr/src/components/Lobby.jsx.
-QUESTION_SETS = ("audita", "qanta")
+# Legacy modes are retained during the frontend migration.
+QUESTION_MODES = (
+    "text",
+    "human",
+    "tts",
+    "audio_trivia",
+    "text_trivia",
+    "mixed_trivia",
+)
 
+TRIVIA_MODES = (
+    "audio_trivia",
+    "text_trivia",
+    "mixed_trivia",
+)
+
+QUESTION_CATEGORIES = (
+    "any",
+    "geo",
+    "name",
+    "person",
+    "element",
+    "pop",
+    "sound",
+)
+
+
+AUDIO_TRIVIA_CATEGORIES = QUESTION_CATEGORIES
+
+TEXT_TRIVIA_CATEGORIES = (
+    "any",
+    "Literature",
+    "History",
+    "Science",
+    "Fine Arts",
+    "Mythology",
+    "Social Science",
+    "Philosophy",
+    "Trash",
+    "Geography",
+    "Religion",
+    "Current Events",
+)
+
+
+
+# JEOPARDY_QUESTION_FORMAT_V1
+QUESTION_FORMATS = ("any", "pyramidal", "single_clue")
+
+JEOPARDY_TEXT_CATEGORIES = ('any', 'History', 'Politics & Government', 'Geography', 'Science & Technology', 'Literature', 'Fine Arts', 'Music', 'Movies & Television', 'Pop Culture & Entertainment', 'Sports & Games', 'Religion', 'Mythology & Folklore', 'Language & Wordplay', 'Business & Economics', 'Food & Lifestyle', 'General Knowledge', 'Animals & Nature', 'Philosophy', 'Social Science', 'Current Events')
 
 class Lobby:
     def __init__(self, initial_player, code, gamemode, auth_token):
@@ -17,16 +62,22 @@ class Lobby:
             "questions_num": 3,  # number of questions per round
             "gap_time": 5,  # time between questions
             "post_buzz_time": 5,  # time after questions players can still buzz
-            # How each question is presented: "text" = clip with the prompt on screen,
-            # "human" = prompt read aloud by a person before the clip, "tts" = read aloud by a
-            # computer voice. See QUESTION_MODES.
-            "question_mode": "text",
-            "question_set": "audita",  # see QUESTION_SETS
+            # New games default to Audio Trivia.
+            # Legacy modes remain accepted for compatibility.
+            "question_mode": "audio_trivia",
+            "reader_mode": "tts",
+            "question_format": "any",
+            "difficulty_range": "any",
+            "question_category": "any",
+            "audio_category": "any",
+            "text_category": "any",
+            "spoken_feedback": True,
         }
         self.start_time = time.time()
         self.auth_token = auth_token
         self.gamemode = gamemode
         self.game_started = False
+        self.participant_uids = {}
 
     # returns list of players (no team indication)
     def get_players_list(self):
@@ -56,10 +107,81 @@ class Lobby:
 
             if setting == 'question_mode' and settings[setting] not in QUESTION_MODES:
                 continue  # an unknown mode would reach the HLS server and every client
-            if setting == 'question_set' and settings[setting] not in QUESTION_SETS:
+            if setting == "question_format":
+                if settings[setting] not in QUESTION_FORMATS:
+                    continue
+
+            if setting == "difficulty_range":
+                if settings[setting] not in (
+                    "any", "0,0", "0,1", "1,1", "1,2", "2,2"
+                ):
+                    continue
+
+            if setting == "reader_mode":
+                if settings[setting] not in ("human", "tts"):
+                    continue
+
+            if setting == "question_category" and settings[setting] not in QUESTION_CATEGORIES:
                 continue
+            if setting == "audio_category":
+                if settings[setting] not in AUDIO_TRIVIA_CATEGORIES:
+                    continue
+
+            if setting == "text_category":
+                if (
+                    settings[setting] not in TEXT_TRIVIA_CATEGORIES
+                    and settings[setting] not in JEOPARDY_TEXT_CATEGORIES
+                ):
+                    continue
+
+            if setting == "spoken_feedback":
+                if not isinstance(settings[setting], bool):
+                    continue
             if setting in self.settings:
                 self.settings[setting] = settings[setting]
+
+
+        # Keep the selected category compatible with the
+        # requested question format.
+
+        question_format = self.settings.get(
+            "question_format", "any"
+        )
+
+        category = self.settings.get(
+            "text_category", "any"
+        )
+
+        legacy_to_jeopardy = {
+            "Science": "Science & Technology",
+            "Mythology": "Mythology & Folklore",
+            "Trash": "Pop Culture & Entertainment"
+        }
+
+        jeopardy_to_legacy = {
+            value: key
+            for key, value in legacy_to_jeopardy.items()
+        }
+
+        if question_format == "pyramidal":
+
+            category = jeopardy_to_legacy.get(
+                category, category
+            )
+
+            if category not in TEXT_TRIVIA_CATEGORIES:
+                category = "any"
+
+        elif question_format == "single_clue":
+
+            category = legacy_to_jeopardy.get(
+                category, category
+            )
+
+            if category not in JEOPARDY_TEXT_CATEGORIES:
+                category = "any"
+
+        self.settings["text_category"] = category
 
     # Returns current lobby state
     def state(self):

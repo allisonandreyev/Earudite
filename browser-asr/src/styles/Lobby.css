@@ -224,3 +224,40 @@
     color: #a3abc0;
     cursor: not-allowed;
 }
+
+
+/* LOBBY_SCROLL_FIX_V1 */
+
+.lobby-wrapper {
+    min-height: 0;
+    min-width: 0;
+}
+
+.lobby-gamesettings-wrapper {
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.lobby-gamesettings-list-wrapper {
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
+    scrollbar-gutter: stable;
+    overscroll-behavior-y: contain;
+}
+
+.lobby-gamesettings-list-wrapper > * {
+    flex-shrink: 0;
+}
+
+.lobby-gamesettings-setting-wrapper {
+    flex-shrink: 0;
+}
+
+.lobby-gamesettings-wrapper > .lobby-title,
+.lobby-gamesettings-buttons-wrapper {
+    flex-shrink: 0;
+}
+

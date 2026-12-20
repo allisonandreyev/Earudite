@@ -4,6 +4,10 @@
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export Q_INST_PATH="$ROOT_DIR/quizzr-server/instance"
+export Q_STG_ROOT="$Q_INST_PATH/storage"
+export PYTHONPATH="$ROOT_DIR/python-deps${PYTHONPATH:+:$PYTHONPATH}"
+
 
 # Locate the 'earudite' conda env. It has lived under both miniconda and anaconda3, so probe the
 # known locations (and $CONDA_PREFIX) instead of hardcoding one — a moved install used to make
@@ -38,6 +42,8 @@ fi
 
 # shellcheck disable=SC1091
 source "$ROOT_DIR/.env.local"
+export CONNECTION_STRING
+export FIREBASE_KEY_PATH
 
 if [ -z "${CONNECTION_STRING:-}" ] || [[ "$CONNECTION_STRING" == *PASTE_MONGODB* ]]; then
   echo "ERROR: CONNECTION_STRING is not set in .env.local" >&2
@@ -80,7 +86,7 @@ if check_port_free 5110 "quizzr-server"; then
   ( cd "$ROOT_DIR/quizzr-server" && \
     OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES \
     CONNECTION_STRING="$CONNECTION_STRING" nohup "$PY_BIN/gunicorn" \
-      -w 4 -b 0.0.0.0:5110 "server:create_app()" >> /tmp/quizzr_server.log 2>&1 & disown )
+      -w 1 -b 0.0.0.0:5110 "server:create_app()" >> /tmp/quizzr_server.log 2>&1 & disown )
   wait_for_port 5110 "quizzr-server"
 fi
 
@@ -117,12 +123,9 @@ if check_port_free 6800 "server"; then
   wait_for_port 6800 "server"
 fi
 
-echo "=== 5/5 browser-asr (frontend dev server, :3000) ==="
-if check_port_free 3000 "browser-asr"; then
-  ( cd "$ROOT_DIR/browser-asr" && nohup npm start >> /tmp/browser_asr.log 2>&1 & disown )
-  wait_for_port 3000 "browser-asr"
-fi
+echo "=== 5/5 browser-asr (production build served by Node :6800) ==="
+echo "React development server skipped."
 
 echo
-echo "Done. Open http://localhost:3000"
-echo "Logs: /tmp/quizzr_server.log /tmp/hls_server.log /tmp/socket_server.log /tmp/node_server.log /tmp/browser_asr.log"
+echo "Done. Open http://localhost:6800"
+echo "Logs: /tmp/quizzr_server.log /tmp/hls_server.log /tmp/socket_server.log /tmp/node_server.log"

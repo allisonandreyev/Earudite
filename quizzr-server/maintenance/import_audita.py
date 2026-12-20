@@ -251,7 +251,20 @@ def load_entries(path: str = None, source: str = "hf") -> list:
             raw = json.loads(f.read())
     # Detect the shape rather than trusting the flag, so --json works with either file.
     if raw and "ground_truth" in raw[0]:
-        return [adapt_hf_entry(e) for e in raw]
+        filtered = [
+            e for e in raw
+            if "dataset" not in e
+            and any(
+                (e.get("file_name") or "").strip().startswith(prefix)
+                for prefix in HF_PATH_PREFIXES
+            )
+        ]
+
+        print(f"Total Hugging Face entries: {len(raw)}")
+        print(f"Our sources entries: {len(filtered)}")
+        print(f"Excluded entries: {len(raw) - len(filtered)}")
+
+        return [adapt_hf_entry(e) for e in filtered]
     return raw
 
 

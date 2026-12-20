@@ -1,9 +1,38 @@
+import {
+    PYRAMIDAL_DIFFICULTIES,
+    normalizeDifficultyRange,
+    supportsDifficulty
+} from "../pyramidalDifficulty";
+// JEOPARDY_FRONTEND_FORMAT_V1
+
+import {
+    useHumanReadingAvailability,
+    getHumanReadingAvailability
+} from "../useHumanReadingAvailability";
+import {
+    normalizeQuestionFormat,
+    getTextCategories
+} from "../triviaModes";
+
 import "../styles/Lobby.css";
 import { useState, useEffect, useReducer, useRef } from "react";
 import PersonIcon from '@material-ui/icons/Person';
 import { useRecoilState, useRecoilValue, useSetRecoilState } from "recoil";
 import { LOBBY_CODE, SOCKET, PLAY_SCREEN, SCREEN, AUTHTOKEN, PROFILE, GAMESETTINGS, URLS } from "../store";
 import axios from "axios";
+import {
+    TRIVIA_MODES,
+    TRIVIA_CHOICES,
+    READER_MODES,
+    normalizeReaderMode,
+    AUDIO_TRIVIA_CATEGORIES,
+    TEXT_TRIVIA_CATEGORIES,
+    normalizeTriviaMode,
+    normalizeAudioCategory,
+    normalizeTextCategory,
+    hasAudioTrivia,
+    hasTextTrivia
+} from "../triviaModes";
 import { useVoiceCommands } from "../voice/registry";
 import Slider from '@material-ui/core/Slider';
 import SwapVertIcon from '@material-ui/icons/SwapVert';
@@ -12,32 +41,7 @@ import {
 } from 'react-tippy';
 
 // How questions are presented. Mirrors lobby.QUESTION_MODES on the socket server.
-export const QUESTION_MODES = [
-    { id: 'text', label: 'Audio + Text', help: 'The clip plays with the question shown on screen.' },
-    { id: 'human', label: 'Human Read', help: 'A person reads the question aloud, then the clip plays. Only questions someone has recorded are used.' },
-    { id: 'tts', label: 'Read by Computer', help: 'A computer voice reads the question aloud, then the clip plays.' },
-];
-
-// Which question pool a game draws from. Mirrors lobby.QUESTION_SETS on the socket server.
-// QANTA questions have no clip: the computer voice reads the whole question (in every mode; "Read by
-// a Person" uses a person's recording where one exists).
-export const QUESTION_SETS = [
-    { id: 'audita', label: 'Audio Clips', help: 'The original Earudite questions: identify a music or sound clip.' },
-    { id: 'qanta', label: 'Quiz Bowl', help: 'Classic quiz bowl tossups from the QANTA dataset. Buzz as soon as you know it.' },
-];
-
-// The modes as they read for a question set. Quiz bowl questions have no clip and are always read
-// aloud, so "Audio + Text" / "Read by Computer" would describe the same reading twice; there the
-// choice is just whether the text is on screen, or a person's recording instead.
-const QANTA_MODE_TEXT = {
-    text: { label: 'Listen + Text', help: 'The question is read aloud and shown on screen as it is read.' },
-    tts: { label: 'TTS', help: 'The question is read aloud with no text on screen, like a real quiz bowl match.' },
-    human: { label: 'Human Read', help: "A person's recording of the question. Only questions someone has recorded are used." },
-};
-export function modesFor(questionSet) {
-    if (questionSet !== 'qanta') return QUESTION_MODES;
-    return QUESTION_MODES.map((m) => ({ ...m, ...QANTA_MODE_TEXT[m.id] }));
-}
+export const QUESTION_MODES = TRIVIA_MODES;
 
 // How many questions have a person's recording. "Read by a person" plays only those, so the option
 // is unavailable while this is 0. null while loading (the option stays usable until we know).
@@ -234,9 +238,19 @@ function Lobby() {
     const setScreen = useSetRecoilState(SCREEN);
     const authtoken = useRecoilValue(AUTHTOKEN);
     const [recoilGameSettings, setRecoilGameSettings] = useRecoilState(GAMESETTINGS);
-    // humanCount is declared below, once gameSettings (and so the chosen question set) exists.
+
     // Quick Play has already asked the server to start the game, so open on the loading screen.
     const [lobbyScreen, setLobbyScreen] = useState(recoilGameSettings['quickstart'] ? "loading" : "inlobby");
+
+    const quickStartRequestedRef = useRef(
+        !!recoilGameSettings['quickstart']
+    );
+
+    const quickStartSentRef = useRef(false);
+
+    const [loadingTimedOut, setLoadingTimedOut] =
+        useState(false);
+
 
     const initialGameSettings = clone(recoilGameSettings);
     console.log(recoilGameSettings);
@@ -271,8 +285,15 @@ function Lobby() {
                 'questions_num': data['questions_num'],
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
-                'question_mode': data['question_mode'] || 'text',
-                'question_set': data['question_set'] || 'audita',
+                'question_mode': normalizeTriviaMode(data['question_mode']),
+                'reader_mode': normalizeReaderMode(data['reader_mode']),
+                'question_format': normalizeQuestionFormat(data['question_format']),
+                'difficulty_range': normalizeDifficultyRange(data['difficulty_range']),
+                'question_category': data['question_category'] || 'any',
+                'audio_category': normalizeAudioCategory(
+                    data['audio_category'] || data['question_category']
+                ),
+                'text_category': normalizeTextCategory(data['text_category'], normalizeQuestionFormat(data['question_format'])),
             });
             setLobbyCode(data['code']);
         };
@@ -300,6 +321,24 @@ function Lobby() {
         socket.on("startgamefailed", startGameFailedListener);
         socket.on("lobbyloading", lobbyLoadingListener);
 
+        // All response listeners are registered.
+        // Only now request the automatic Quick Play start.
+        if (
+            quickStartRequestedRef.current &&
+            !quickStartSentRef.current
+        ) {
+            quickStartSentRef.current = true;
+
+            socket.emit("lobbyloading", {
+                auth: authtoken
+            });
+
+            socket.emit("startgame", {
+                auth: authtoken
+            });
+        }
+
+
 
         return function cleanSockets() {
             socket.off("lobbystate", lobbyStateListener);
@@ -316,6 +355,18 @@ function Lobby() {
     }, [socket]);
     
 
+    useEffect(() => {
+        setLoadingTimedOut(false);
+
+        if (lobbyScreen !== "loading") return;
+
+        const timer = setTimeout(() => {
+            setLoadingTimedOut(true);
+        }, 150000);
+
+        return () => clearTimeout(timer);
+    }, [lobbyScreen]);
+
     function leave() {
         socket.emit("leavelobby", {
             auth: authtoken
@@ -324,12 +375,36 @@ function Lobby() {
     }
 
     function start() {
+
+        if (
+            selectedReader === "human" &&
+            !humanReadingState.available
+        ) {
+            window.alert(humanReadingState.message);
+            return;
+        }
+
+        if (
+            selectedReader === "human" &&
+            selectedMode === "mixed_trivia" &&
+            Number(gameSettings["questions_num"]) *
+            Number(gameSettings["rounds"]) < 2
+        ) {
+            window.alert(
+                "Mixed Trivia requires at least two questions."
+            );
+            return;
+        }
+
+        setLobbyScreen("loading");
+
+        socket.emit("lobbyloading", {
+            auth: authtoken
+        });
+
         socket.emit("startgame", {
             auth: authtoken
         });
-        socket.emit("lobbyloading", {
-            auth: authtoken
-        })
     }
 
     //emits update to settings and the socket will emit settings back
@@ -339,6 +414,111 @@ function Lobby() {
             settings: updatedSettings,
         });
     }
+
+    const selectedMode = normalizeTriviaMode(
+        gameSettings['question_mode']
+    );
+
+    const selectedReader = normalizeReaderMode(
+        gameSettings['reader_mode']
+    );
+
+    const selectedFormat = normalizeQuestionFormat(
+        gameSettings["question_format"]
+    );
+
+    const selectedDifficultyRange = normalizeDifficultyRange(
+        gameSettings["difficulty_range"]
+    );
+
+    const textCategories = getTextCategories(
+        selectedFormat
+    );
+
+
+    const humanAvailability = useHumanReadingAvailability();
+
+    const humanReadingState = getHumanReadingAvailability(
+        selectedMode,
+        humanAvailability,
+        selectedFormat,
+        normalizeAudioCategory(
+            gameSettings.audio_category ||
+            gameSettings.question_category
+        ),
+        normalizeTextCategory(
+            gameSettings.text_category, selectedFormat
+        ),
+        selectedDifficultyRange
+    );
+
+    function selectReaderMode(mode) {
+        const normalized = normalizeReaderMode(mode);
+
+        if (
+            normalized === "human" &&
+            !humanReadingState.available
+        ) {
+            window.alert(humanReadingState.message);
+            return;
+        }
+
+        updateSettings({
+            reader_mode: normalized
+        });
+    }
+
+    function selectTriviaMode(choice) {
+        updateSettings({
+            question_mode: choice.mode,
+            question_format: choice.format,
+            text_category: normalizeTextCategory(
+                gameSettings.text_category, choice.format
+            )
+        });
+    }
+
+    function triviaChoiceSelected(choice) {
+        return selectedMode === choice.mode &&
+            (selectedMode !== "text_trivia" ||
+                selectedFormat === choice.format);
+    }
+
+    const categoryVoiceCommands = [
+        ...(hasAudioTrivia(selectedMode)
+            ? AUDIO_TRIVIA_CATEGORIES.map(category => ({
+                id: `lobby.audioCategory.${category.id}`,
+                label: `Audio category: ${category.label}`,
+                phrases: [
+                    `audio category ${category.label}`,
+                    `select audio ${category.label}`,
+                    ...(selectedMode === "audio_trivia"
+                        ? [category.label, `select ${category.label}`]
+                        : [])
+                ],
+                run: () => updateSettings({
+                    audio_category: category.id
+                })
+            }))
+            : []),
+
+        ...(hasTextTrivia(selectedMode)
+            ? textCategories.map(category => ({
+                id: `lobby.textCategory.${category.id}`,
+                label: `Text category: ${category.label}`,
+                phrases: [
+                    `text category ${category.label}`,
+                    `select text ${category.label}`,
+                    ...(selectedMode === "text_trivia"
+                        ? [category.label, `select ${category.label}`]
+                        : [])
+                ],
+                run: () => updateSettings({
+                    text_category: category.id
+                })
+            }))
+            : [])
+    ];
 
     useVoiceCommands('lobby', [
         {
@@ -363,36 +543,22 @@ function Lobby() {
             phrases: ['two teams', 'teams on', 'enable teams'],
             run: () => updateSettings({ teams: 2 }),
         },
-        {
-            id: 'lobby.modeText',
-            label: 'Audio + text questions',
-            phrases: ['text mode', 'audio and text', 'show text'],
-            run: () => updateSettings({ question_mode: 'text' }),
-        },
-        {
-            id: 'lobby.modeHuman',
-            label: 'Questions read by a person',
-            phrases: ['human mode', 'read by a person', 'human reader'],
-            run: () => { if (humanCount !== 0) updateSettings({ question_mode: 'human' }); },
-        },
-        {
-            id: 'lobby.modeTts',
-            label: 'Questions read by computer',
-            phrases: ['computer mode', 'read by computer', 'computer voice', 'text to speech'],
-            run: () => updateSettings({ question_mode: 'tts' }),
-        },
-        {
-            id: 'lobby.setQanta',
-            label: 'Quiz bowl questions',
-            phrases: ['quiz bowl', 'quizbowl', 'quiz bowl questions', 'qanta'],
-            run: () => updateSettings({ question_set: 'qanta' }),
-        },
-        {
-            id: 'lobby.setAudita',
-            label: 'Audio clip questions',
-            phrases: ['audio clips', 'audio questions', 'clip questions', 'original questions'],
-            run: () => updateSettings({ question_set: 'audita' }),
-        },
+        ...TRIVIA_CHOICES.map(mode => ({
+            id: `lobby.mode.${mode.id}`,
+            label: mode.label,
+            phrases: mode.phrases,
+            run: () => selectTriviaMode(mode)
+        })),
+
+        ...READER_MODES.map(reader => ({
+            id: `lobby.reader.${reader.id}`,
+            label: reader.label,
+            phrases: reader.phrases,
+            run: () => selectReaderMode(reader.id)
+        })),
+
+        ...categoryVoiceCommands,
+
         {
             id: 'lobby.teams0',
             label: 'No teams',
@@ -450,35 +616,186 @@ function Lobby() {
                                 </div>
                             </div> */}
                         </div>
-                        <div class="lobby-gamesettings-setting-wrapper">
-                            <div>Question set</div>
-                            <div class="lobby-gamesettings-hor-flex">
-                                {QUESTION_SETS.map((qs) => (
-                                    <Tooltip key={qs.id} title={qs.help} position="top" trigger="mouseenter" unmountHTMLWhenHide="true">
-                                        <div onClick={() => updateSettings({'question_set': qs.id})}
-                                             className={"lobby-gamesettings-selector-item " + ((gameSettings['question_set'] || 'audita') === qs.id ? "lobby-gamesettings-selector-selected" : "")}>
-                                            {qs.label}
-                                        </div>
-                                    </Tooltip>
+                        <div className="lobby-gamesettings-setting-wrapper">
+                            <div>Trivia mode</div>
+
+                            <div style={{
+                                display: "grid",
+                                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                                gap: "8px",
+                                width: "100%"
+                            }}>
+                                {TRIVIA_CHOICES.map(mode => (
+                                    <button
+                                        key={mode.id}
+                                        type="button"
+                                        title={mode.help}
+                                        aria-pressed={triviaChoiceSelected(mode)}
+                                        onClick={() => selectTriviaMode(mode)}
+                                        className={
+                                            "lobby-gamesettings-selector-item "
+                                            + (
+                                                triviaChoiceSelected(mode)
+                                                    ? "lobby-gamesettings-selector-selected"
+                                                    : ""
+                                            )
+                                        }
+                                        style={{
+                                            flex: "1 1 110px",
+                                            cursor: "pointer",
+                                            fontFamily: "inherit",
+                                            fontSize: "14px"
+                                        }}
+                                    >
+                                        {mode.label}
+                                    </button>
                                 ))}
                             </div>
-                        </div>
-                        <div class="lobby-gamesettings-setting-wrapper">
-                            <div>Questions</div>
-                            <div class="lobby-gamesettings-hor-flex">
-                                {modesFor(gameSettings['question_set'] || 'audita').map((m) => {
-                                    const st = modeState(m, humanCount);
-                                    return (
-                                        <Tooltip key={m.id} title={st.help} position="top" trigger="mouseenter" unmountHTMLWhenHide="true">
-                                            <div onClick={() => { if (!st.disabled) updateSettings({'question_mode': m.id}); }}
-                                                 className={"lobby-gamesettings-selector-item " + (st.disabled ? "lobby-gamesettings-selector-disabled " : "") + ((gameSettings['question_mode'] || 'text') === m.id ? "lobby-gamesettings-selector-selected" : "")}>
-                                                {st.label}
-                                            </div>
-                                        </Tooltip>
-                                    );
-                                })}
+
+                            <div style={{
+                                fontSize: "13px",
+                                color: "#69758c",
+                                marginTop: "6px"
+                            }}>
+                                {TRIVIA_CHOICES.find(
+                                    triviaChoiceSelected
+                                )?.help}
                             </div>
                         </div>
+
+                        {[
+                            {
+                                visible: hasAudioTrivia(selectedMode),
+                                key: "audio_category",
+                                label: "Audio category",
+                                categories: AUDIO_TRIVIA_CATEGORIES,
+                                value: normalizeAudioCategory(
+                                    gameSettings.audio_category
+                                )
+                            },
+                            {
+                                visible: hasTextTrivia(selectedMode),
+                                key: "text_category",
+                                label: "Text category",
+                                categories: textCategories,
+                                value: normalizeTextCategory(
+                                    gameSettings.text_category,
+                                    selectedFormat
+                                )
+                            },
+                            {
+                                visible: supportsDifficulty(
+                                    selectedMode, selectedFormat
+                                ),
+                                key: "difficulty_range",
+                                label: "Difficulty range",
+                                categories: PYRAMIDAL_DIFFICULTIES,
+                                value: selectedDifficultyRange
+                            }
+                        ].filter(item => item.visible).map(item => (
+                            <div
+                                className="lobby-gamesettings-setting-wrapper"
+                                key={item.key}
+                            >
+                                <div>{item.label}</div>
+
+                                <select
+                                    aria-label={item.label}
+                                    value={item.value}
+                                    onChange={event => updateSettings({
+                                        [item.key]: event.target.value
+                                    })}
+                                    style={{
+                                        width: "100%",
+                                        maxWidth: "100%",
+                                        padding: "10px",
+                                        borderRadius: "6px",
+                                        border: "1px solid #aaa",
+                                        fontSize: "14px",
+                                        backgroundColor: "white",
+                                        color: "#333"
+                                    }}
+                                >
+                                    {item.categories.map(category => (
+                                        <option
+                                            key={category.id}
+                                            value={category.id}
+                                        >
+                                            {category.label}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        ))}
+
+                        <div className="lobby-gamesettings-setting-wrapper">
+                            <div>
+                                Question narration
+
+                                <div
+                                    aria-live="polite"
+                                    style={{
+                                        fontSize: "12px",
+                                        marginTop: "6px",
+                                        fontWeight: "normal",
+                                        color: humanReadingState.available
+                                            ? "#21864b"
+                                            : "#69758c"
+                                    }}
+                                >
+                                    {humanReadingState.message}
+                                </div>
+                            </div>
+
+                            <div style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                gap: "8px",
+                                width: "100%"
+                            }}>
+                                {READER_MODES.map(reader => (
+                                    <button
+                                        key={reader.id}
+                                        type="button"
+                                        title={reader.help}
+                                        aria-pressed={
+                                            selectedReader === reader.id
+                                        }
+                                        onClick={() =>
+                                            selectReaderMode(reader.id)
+                                        }
+                                        className={
+                                            "lobby-gamesettings-selector-item " +
+                                            (
+                                                selectedReader === reader.id
+                                                    ? "lobby-gamesettings-selector-selected"
+                                                    : ""
+                                            )
+                                        }
+                                        style={{
+                                            flex: "1 1 130px",
+                                            cursor: "pointer",
+                                            fontFamily: "inherit",
+                                            fontSize: "14px"
+                                        }}
+                                    >
+                                        {reader.label}
+                                    </button>
+                                ))}
+                            </div>
+
+                            <div style={{
+                                fontSize: "13px",
+                                color: "#69758c",
+                                marginTop: "6px"
+                            }}>
+                                {selectedReader === "human"
+                                    ? "Only verified human recordings are used. Availability depends on the selected trivia mode and categories."
+                                    : "Questions are narrated using the computer voice."
+                                }
+                            </div>
+                        </div>
+
                         <div class="lobby-gamesettings-setting-wrapper">
                             <div>Questions per round</div>
                             <SettingSlider
@@ -561,8 +878,44 @@ function Lobby() {
         );
     } else {
         return (
-            <div class="lobby-loading-wrapper">
-                Loading game, please wait...
+            <div className="lobby-loading-wrapper">
+                <div style={{
+                    textAlign: "center",
+                    padding: "24px"
+                }}>
+                    <div>
+                        {loadingTimedOut
+                            ? "Game preparation is taking too long."
+                            : "Preparing your game..."}
+                    </div>
+
+                    <p style={{
+                        fontSize: "15px",
+                        fontWeight: 400,
+                        color: "#69758c",
+                        marginTop: "16px"
+                    }}>
+                        {loadingTimedOut
+                            ? "Return to Play and try again."
+                            : "Loading questions and preparing audio."}
+                    </p>
+
+                    <button
+                        onClick={leave}
+                        style={{
+                            marginTop: "24px",
+                            padding: "12px 24px",
+                            border: "1px solid #6287f7",
+                            borderRadius: "8px",
+                            background: "white",
+                            color: "#6287f7",
+                            fontSize: "15px",
+                            cursor: "pointer"
+                        }}
+                    >
+                        Cancel and return to Play
+                    </button>
+                </div>
             </div>
         );
     }

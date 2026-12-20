@@ -192,3 +192,645 @@
     color: #a3abc0;
     cursor: not-allowed;
 }
+
+
+/* ============================================================
+   Dedicated Quick Play setup page
+   ============================================================ */
+
+.quick-setup-wrapper {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    overflow-y: auto;
+    box-sizing: border-box;
+    padding: 1.5rem;
+}
+
+.quick-setup-page {
+    width: 100%;
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 0.5rem 0 1.5rem;
+    box-sizing: border-box;
+    color: #25334d;
+}
+
+.quick-setup-back {
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin-bottom: 1rem;
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: #6287f7;
+    cursor: pointer;
+}
+
+.quick-setup-back:hover {
+    color: #2e60f5;
+}
+
+.quick-setup-heading {
+    font-size: 2rem;
+    font-weight: 700;
+    color: #263858;
+    margin-bottom: 0.35rem;
+}
+
+.quick-setup-subheading {
+    font-size: 1rem;
+    color: #75829a;
+    margin-bottom: 1.5rem;
+}
+
+.quick-setup-section-title {
+    font-size: 1.15rem;
+    font-weight: 600;
+    margin: 1.5rem 0 0.85rem;
+    color: #344675;
+}
+
+/* Category cards */
+
+.quick-category-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.85rem;
+}
+
+.quick-category-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    text-align: left;
+    align-items: stretch;
+    min-width: 0;
+    min-height: 145px;
+    padding: 1rem;
+    background: #ffffff;
+    border: 2px solid #e3e8f2;
+    border-top: 4px solid var(--category-color);
+    border-radius: 0.8rem;
+    font-family: inherit;
+    cursor: pointer;
+    box-sizing: border-box;
+    transition:
+        background 0.15s ease,
+        border-color 0.15s ease,
+        box-shadow 0.15s ease,
+        transform 0.15s ease;
+}
+
+.quick-category-card:hover {
+    border-color: var(--category-color);
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(45, 65, 110, 0.08);
+}
+
+.quick-category-selected {
+    border-color: var(--category-color);
+    background: #f5f8ff;
+    box-shadow: 0 0 0 1px var(--category-color);
+}
+
+.quick-category-any {
+    grid-column: 1 / -1;
+    min-height: 95px;
+}
+
+.quick-category-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.6rem;
+}
+
+.quick-category-icon {
+    font-size: 1.8rem;
+    line-height: 1.2;
+}
+
+.quick-category-check {
+    width: 23px;
+    height: 23px;
+    border: 1px solid #dbe1ed;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: white;
+    flex-shrink: 0;
+}
+
+.quick-category-selected .quick-category-check {
+    background: var(--category-color);
+    border-color: var(--category-color);
+}
+
+.quick-category-title {
+    color: #263858;
+    font-size: 0.98rem;
+    font-weight: 700;
+    line-height: 1.4;
+    margin-bottom: 0.45rem;
+    overflow-wrap: break-word;
+}
+
+.quick-category-description {
+    color: #77839a;
+    font-size: 0.85rem;
+    font-weight: 400;
+    line-height: 1.5;
+}
+
+/* Question format selection */
+
+.quick-format-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.85rem;
+}
+
+.quick-format-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    text-align: left;
+    min-width: 0;
+    padding: 1rem;
+    background: white;
+    border: 2px solid #e3e8f2;
+    border-radius: 0.8rem;
+    cursor: pointer;
+    font-family: inherit;
+    transition:
+        background 0.15s ease,
+        border-color 0.15s ease;
+}
+
+.quick-format-card:hover:not(:disabled) {
+    border-color: #6287f7;
+}
+
+.quick-format-selected {
+    border-color: #6287f7;
+    background: #eef3ff;
+}
+
+.quick-format-title {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: #344675;
+    margin-bottom: 0.5rem;
+}
+
+.quick-format-description {
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: #77839a;
+}
+
+.quick-format-card:disabled {
+    background: #f4f5f8;
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* Start button */
+
+.quick-setup-footer {
+    display: flex;
+    justify-content: center;
+    margin-top: 1.75rem;
+    padding-bottom: 0.75rem;
+}
+
+.quick-setup-start {
+    width: 100%;
+    max-width: 380px;
+    padding: 0.95rem 2rem;
+    border: none;
+    border-radius: 0.65rem;
+    background: #2e60f5;
+    color: white;
+    font-size: 1.1rem;
+    font-weight: 700;
+    font-family: inherit;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.quick-setup-start:hover {
+    background: #204ed8;
+}
+
+.quick-category-card:focus-visible,
+.quick-format-card:focus-visible,
+.quick-setup-back:focus-visible,
+.quick-setup-start:focus-visible {
+    outline: 3px solid #6287f7;
+    outline-offset: 3px;
+}
+
+/* Responsive layout */
+
+@media (max-width: 950px) {
+    .quick-category-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 650px) {
+    .quick-setup-wrapper {
+        padding: 1rem;
+    }
+
+    .quick-category-grid,
+    .quick-format-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .quick-category-card {
+        min-height: auto;
+    }
+
+    .quick-setup-heading {
+        font-size: 1.6rem;
+    }
+}
+
+
+/* ============================================================
+   Quick Play layout corrections
+   ============================================================ */
+
+/* Constrain the parent containers only when Quick Play is open. */
+
+.page-body-wrapper:has(.quick-setup-wrapper) {
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.page-body-wrapper:has(.quick-setup-wrapper)
+.page-header-wrapper {
+    flex-shrink: 0;
+}
+
+.page-body-content-wrapper:has(.quick-setup-wrapper) {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.play-content-wrapper:has(.quick-setup-wrapper) {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.play-content-wrapper:has(.quick-setup-wrapper)
+.play-gamemode-wrapper {
+    flex-shrink: 0;
+}
+
+/* Keep scrolling inside the white application panel. */
+
+.quick-setup-wrapper {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 0.85rem 1.25rem;
+    scrollbar-width: thin;
+    scrollbar-color: #c6d3f5 transparent;
+}
+
+.quick-setup-page {
+    padding: 0 0 0.5rem;
+    text-align: left;
+}
+
+.quick-setup-back {
+    display: block;
+    margin-bottom: 0.65rem;
+    font-size: 0.85rem;
+}
+
+.quick-setup-heading {
+    font-size: 1.55rem;
+    margin-bottom: 0.2rem;
+}
+
+.quick-setup-subheading {
+    font-size: 0.85rem;
+    margin-bottom: 0.75rem;
+}
+
+.quick-setup-section-title {
+    font-size: 1rem;
+    margin: 0.85rem 0 0.6rem;
+}
+
+/* Compact category cards. */
+
+.quick-category-grid {
+    gap: 0.6rem;
+}
+
+.quick-category-card {
+    min-height: 0;
+    padding: 0.65rem;
+    border-top-width: 3px;
+    border-radius: 0.6rem;
+}
+
+.quick-category-top {
+    margin-bottom: 0.35rem;
+}
+
+.quick-category-icon {
+    font-size: 1.3rem;
+}
+
+.quick-category-check {
+    width: 18px;
+    height: 18px;
+    font-size: 0.7rem;
+}
+
+.quick-category-title {
+    font-size: 0.85rem;
+    line-height: 1.3;
+    margin-bottom: 0.3rem;
+}
+
+.quick-category-description {
+    font-size: 0.75rem;
+    line-height: 1.35;
+}
+
+/* Make Any category a compact horizontal card. */
+
+.quick-category-any {
+    display: grid;
+    grid-template-columns: 2rem minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    column-gap: 0.55rem;
+    align-items: center;
+    padding: 0.65rem 2.6rem 0.65rem 0.75rem;
+    min-height: 0;
+}
+
+.quick-category-any .quick-category-top {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    margin: 0;
+}
+
+.quick-category-any .quick-category-check {
+    position: absolute;
+    right: 0.85rem;
+    top: 50%;
+    transform: translateY(-50%);
+}
+
+.quick-category-any .quick-category-title {
+    grid-column: 2;
+    grid-row: 1;
+    margin-bottom: 0.15rem;
+}
+
+.quick-category-any .quick-category-description {
+    grid-column: 2;
+    grid-row: 2;
+}
+
+/* More compact question format options. */
+
+.quick-format-grid {
+    gap: 0.6rem;
+}
+
+.quick-format-card {
+    padding: 0.65rem;
+    border-radius: 0.6rem;
+}
+
+.quick-format-title {
+    font-size: 0.85rem;
+    margin-bottom: 0.3rem;
+}
+
+.quick-format-description {
+    font-size: 0.75rem;
+    line-height: 1.35;
+}
+
+/* Keep Start Game accessible at the bottom while scrolling. */
+
+.quick-setup-footer {
+    position: sticky;
+    bottom: 0;
+    background: white;
+    border-top: 1px solid #e7ebf4;
+    margin-top: 0.85rem;
+    padding: 0.65rem 0 0.25rem;
+    z-index: 5;
+}
+
+.quick-setup-start {
+    max-width: 300px;
+    padding: 0.7rem 1.5rem;
+    font-size: 0.95rem;
+}
+
+@media (max-width: 650px) {
+    .quick-setup-wrapper {
+        padding: 0.75rem;
+    }
+}
+
+
+/* Adaptive Quick Play setup */
+
+.quick-setup-wrapper {
+    padding: 0.4rem 1rem 0.6rem;
+}
+
+.quick-setup-page {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+    max-width: none;
+    padding: 0;
+}
+
+.quick-setup-topline {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin: 0 0 0.25rem;
+}
+
+.quick-setup-topline .quick-setup-back {
+    margin: 0;
+    flex-shrink: 0;
+}
+
+.quick-setup-topline .quick-setup-heading {
+    margin: 0;
+    font-size: 1.25rem;
+}
+
+.quick-setup-page .quick-setup-section-title {
+    margin: 0.55rem 0 0.4rem;
+    font-size: 0.95rem;
+}
+
+.quick-setup-page > * {
+    flex-shrink: 0;
+}
+
+.quick-mode-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(min-content, 1fr);
+    gap: 0.5rem;
+    flex: 1 0 auto;
+}
+
+.quick-setup-page .quick-format-card {
+    display: grid;
+    grid-template-columns: 1.6rem minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    align-content: center;
+    align-items: center;
+    gap: 0.2rem 0.55rem;
+    min-height: 0;
+    padding: 0.55rem 0.75rem;
+    text-align: left;
+}
+
+.quick-setup-option-icon {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    font-size: 1.2rem;
+    line-height: 1.2;
+}
+
+.quick-setup-page .quick-format-title {
+    grid-column: 2;
+    font-size: 0.9rem;
+    margin: 0;
+}
+
+.quick-setup-page .quick-format-description {
+    grid-column: 2;
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+
+.quick-setup-filters {
+    display: grid;
+    grid-template-columns: repeat(
+        auto-fit, minmax(min(100%, 11rem), 1fr)
+    );
+    gap: 0.5rem;
+    margin-bottom: 0.1rem;
+}
+
+.quick-setup-filter {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    gap: 0.3rem;
+    padding: 0.4rem 0.55rem;
+    border: 1px solid #dbe2ef;
+    border-radius: 8px;
+}
+
+.quick-setup-filter:only-child {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 0.6rem;
+}
+
+.quick-setup-filter-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #334155;
+}
+
+.quick-setup-filter-select {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 0.4rem 0.5rem;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: white;
+    color: #334155;
+    font-family: inherit;
+    font-size: 0.85rem;
+}
+
+.quick-narration-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+}
+
+.quick-narration-availability {
+    grid-column: 2;
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+
+.quick-setup-note {
+    margin: 0.35rem 0;
+    color: #69758c;
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+
+.quick-setup-short-pool {
+    display: block;
+    margin-top: 0.2rem;
+}
+
+.quick-setup-page .quick-setup-footer {
+    margin-top: 0.5rem;
+    padding: 0.5rem 0 0.2rem;
+}
+
+.quick-setup-page .quick-setup-start {
+    max-width: none;
+    width: 100%;
+    padding: 0.65rem 1rem;
+}
+
+@media (max-width: 650px) {
+    .quick-setup-wrapper {
+        padding: 0.5rem;
+    }
+
+    .quick-mode-grid,
+    .quick-narration-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .quick-setup-filter:only-child {
+        display: flex;
+        align-items: stretch;
+    }
+}

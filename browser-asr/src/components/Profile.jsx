@@ -112,7 +112,23 @@ function RecordingHistoryItem(props) {
                     </div>
                 ) : (
                     <div class="profile-recordinghistory-item-score">
-                        {item['avgRating'] != null ? `Rating: ${item['avgRating'].toFixed(1)}` : 'Pending review'}
+                        {item['reviewStatus'] === 'approved' ? (
+                            <span style={{color: '#15803d'}}>
+                                Approved · +{item['recordingPoints'] || 0} points
+                            </span>
+                        ) : item['reviewStatus'] === 'rejected' ? (
+                            <span style={{color: '#b91c1c'}}>
+                                Rejected
+                            </span>
+                        ) : item['reviewStatus'] === 'pending' ? (
+                            <span style={{color: '#946200'}}>
+                                Pending review
+                            </span>
+                        ) : item['avgRating'] != null ? (
+                            `Rating: ${item['avgRating'].toFixed(1)}`
+                        ) : (
+                            'Not yet reviewed'
+                        )}
                     </div>
                 )}
             </div>

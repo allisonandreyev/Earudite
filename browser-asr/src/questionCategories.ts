@@ -1,6 +1,3 @@
-// Single source of truth for the question-recording category picker. Must stay in sync with
-// the bucket names in quizzr-server/question_categories.py's ALL_BUCKETS — these are passed
-// verbatim as the `category` query param to GET /question/unrec.
 export interface QuestionCategoryOption {
     id: string;
     label: string;
@@ -8,21 +5,41 @@ export interface QuestionCategoryOption {
 
 export const ANY_CATEGORY_ID = "any";
 
-export const QUESTION_CATEGORIES: QuestionCategoryOption[] = [
+// Original AUDITA categories used for gameplay.
+export const GAME_QUESTION_CATEGORIES: QuestionCategoryOption[] = [
     { id: ANY_CATEGORY_ID, label: "Any category" },
-    { id: "Music ID", label: "Music ID" },
-    { id: "Musical Elements", label: "Musical Elements" },
-    { id: "Sports/Pop Culture", label: "Sports/Pop Culture" },
-    { id: "Character/Person", label: "Character/Person" },
-    { id: "Geography", label: "Geography" },
-    { id: "Sound/Environment", label: "Sound/Environment" },
-    // Quiz bowl categories from the QANTA import.
-    { id: "History", label: "History" },
-    { id: "Literature", label: "Literature" },
-    { id: "Science", label: "Science" },
-    { id: "Fine Arts", label: "Fine Arts" },
-    { id: "Social Science", label: "Social Science" },
-    { id: "Religion/Myth/Philosophy", label: "Religion/Myth/Philosophy" },
-    // question_categories.py also defines a "Miscellaneous" fallback bucket, deliberately omitted
-    // here: it only holds QANTA's 438 "Current Events" questions.
+    { id: "geo", label: "Cultural Geography in Sound" },
+    { id: "name", label: "Name The Music: Songs, Artists & Composers" },
+    { id: "person", label: "Who's Who? Name That Persona" },
+    { id: "element", label: "Elements of Musical Works" },
+    { id: "pop", label: "Pop culture and media" },
+    { id: "sound", label: "Environmental and Acoustic Sound Recognition" },
 ];
+
+// Preserve existing backend identifiers for the recording interface.
+const RECORDING_CATEGORY_IDS: Record<string, string> = {
+    any: "any",
+    geo: "Geography",
+    name: "Music ID",
+    person: "Character/Person",
+    element: "Musical Elements",
+    pop: "Sports/Pop Culture",
+    sound: "Sound/Environment",
+};
+
+export const QUESTION_CATEGORIES: QuestionCategoryOption[] =
+    GAME_QUESTION_CATEGORIES.map((category) => ({
+        id: RECORDING_CATEGORY_IDS[category.id],
+        label: category.label,
+    }));
+
+export function getCategoryLabel(id: string): string {
+    // QANTA retains its original internal category identifier.
+    if (id === "Trash") {
+        return "Pop Culture & Miscellaneous";
+    }
+
+    return GAME_QUESTION_CATEGORIES.find(
+        (category) => category.id === id
+    )?.label || id;
+}

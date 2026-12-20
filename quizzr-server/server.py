@@ -47,10 +47,12 @@ import question_quality
 import qanta_text
 import rec_processing
 import soundex
+import asr_error
 import bert_matcher
 import sv_util
 from sv_api import QuizzrAPISpec
 from tpm import QuizzrTPM
+from audio_storage import audio_exists, read_audio, delete_audio_blob
 from sv_errors import UsernameTakenError, ProfileNotFoundError, MalformedProfileError
 
 logging.basicConfig(level=os.environ.get("QUIZZR_LOG") or "INFO")
@@ -359,6 +361,12 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
     user_rate_limits = app.config["ENDPOINT_RATE_LIMITS"]
     for event, parameters in user_rate_limits.items():
         rate_limiter.create_event(event, max_calls=parameters["maxCalls"], unit_time=parameters["unitTime"])
+
+    rate_limiter.create_event(
+        "/audio POST local-question",
+        max_calls=4,
+        unit_time=20
+    )
     app.logger.info("Finished initializing per-user rate limiter")
 
     secret_keys = {}
@@ -386,8 +394,6 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         elif request.method == "POST":
             decoded = _verify_id_token()
             user_id = decoded['uid']
-            if not rate_limiter.valid_call("/audio POST", user_id):
-                abort(HTTPStatus.TOO_MANY_REQUESTS)
 
             # Abort if the user is banned or has not consented.
             _block_users(user_id)
@@ -397,6 +403,16 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
             sentence_ids = request.form.getlist("sentenceId")
             diarization_metadata_list = request.form.getlist("diarMetadata")
             rec_types = request.form.getlist("recType")
+
+            event = (
+                "/audio POST local-question"
+                if rec_types and all(x == "normal" for x in rec_types)
+                else "/audio POST"
+            )
+
+            if not rate_limiter.valid_call(event, user_id):
+                abort(HTTPStatus.TOO_MANY_REQUESTS)
+
             expected_answers = request.form.getlist("expectedAnswer")
             transcripts = request.form.getlist("transcript")
             correct_flags = request.form.getlist("correct")
@@ -521,6 +537,94 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
             response["errors"] = [{"type": err[0], "reason": err[1]} for err in errs]
         return response
 
+    def _save_local_question_submissions(submissions):
+        from local_question_storage import save_batch
+        from jeopardy_question_bank import is_jeopardy_question_id
+        from wave import Error as WaveError
+
+        qid = submissions[0][1]["qb_id"]
+
+        if is_jeopardy_question_id(qid):
+            from jeopardy_recording import get_recording_question
+
+            question = get_recording_question(qid)
+
+            if not question:
+                abort(HTTPStatus.FORBIDDEN)
+
+            question = dict(question)
+            question["dataset"] = "jeopardy"
+            question["category"] = question.get("broadCategory")
+            question["tokenizations"] = [[
+                0, len(question["transcript"])
+            ]]
+        else:
+            query = {"qb_id": {"$in": [qid, str(qid)]}}
+
+            question = qtpm.rec_questions.find_one(query)
+
+            if question is None:
+                question = qtpm.unrec_questions.find_one(query)
+
+        if not question or not question.get("transcript"):
+            abort(HTTPStatus.NOT_FOUND)
+
+        if not question.get("tokenizations"):
+            question["tokenizations"] = [[
+                0, len(question["transcript"])
+            ]]
+
+        try:
+            if question.get("dataset") == "qanta":
+                from recording_segmentation import (
+                    merge_recording_spans
+                )
+
+                original_spans = question["tokenizations"]
+
+                merged_spans = merge_recording_spans(
+                    question["transcript"],
+                    original_spans
+                )
+
+                if len(submissions) == len(merged_spans):
+                    question = dict(question)
+                    question["tokenizations"] = merged_spans
+
+                elif len(submissions) != len(original_spans):
+                    raise ValueError(
+                        "Incorrect recording segment count"
+                    )
+
+            batch_id = save_batch(submissions, question)
+
+        except (ValueError, WaveError, EOFError):
+            return {
+                "error": "Invalid or incomplete recording batch."
+            }, HTTPStatus.BAD_REQUEST
+
+        except OSError as exc:
+            app.logger.error(
+                "Local question recording storage failed: %s",
+                type(exc).__name__
+            )
+
+            return {
+                "error": "Recording storage is temporarily unavailable."
+            }, HTTPStatus.INSUFFICIENT_STORAGE
+
+        return {
+            "localStored": True,
+            "batchId": batch_id,
+            "reviewStatus": "pending",
+            "expectedAnswer": (
+                question.get("answer")
+                if isinstance(question.get("answer"), str)
+                else None
+            )
+        }, HTTPStatus.CREATED
+
+
     def pre_screen(recordings: List[werkzeug.datastructures.FileStorage],
                    rec_types: List[str],
                    user_id: str,
@@ -610,6 +714,59 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                     True
                 )
 
+            # Validate Jeopardy recording contributions before
+            # writing any audio into the processing queue.
+            if rec_type == "normal" and qb_id:
+
+                try:
+                    parsed_qid = int(qb_id)
+                except (ValueError, TypeError):
+                    return _make_err_response(
+                        "Invalid question ID",
+                        "invalid_arg",
+                        HTTPStatus.BAD_REQUEST,
+                        ["qb_id"],
+                        True
+                    )
+
+                from jeopardy_question_bank import (
+                    is_jeopardy_question_id,
+                    JEOPARDY_BASE_ID,
+                    JEOPARDY_LAST_ID
+                )
+
+                if JEOPARDY_BASE_ID <= parsed_qid <= JEOPARDY_LAST_ID:
+
+                    if not is_jeopardy_question_id(parsed_qid):
+                        abort(
+                            HTTPStatus.BAD_REQUEST,
+                            description="Invalid Jeopardy question ID"
+                        )
+
+                    from jeopardy_recording import (
+                        get_recording_question
+                    )
+
+                    question = get_recording_question(parsed_qid)
+
+                    if question is None:
+                        abort(
+                            HTTPStatus.FORBIDDEN,
+                            description=(
+                                "Jeopardy question is not authorized "
+                                "for recording contributions"
+                            )
+                        )
+
+                    if len(recordings) != 1 or sentence_id is not None:
+                        abort(
+                            HTTPStatus.BAD_REQUEST,
+                            description=(
+                                "Jeopardy clues require one complete "
+                                "recording without a sentence ID"
+                            )
+                        )
+
             _debug_variable("user_id", user_id)
 
             metadata = {
@@ -635,6 +792,18 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 metadata["preferredModel"] = preferred_model
 
             submissions.append((recording, metadata))
+
+        if submissions and any(
+            meta["recType"] == "normal"
+            for _, meta in submissions
+        ):
+            if not all(
+                meta["recType"] == "normal"
+                for _, meta in submissions
+            ):
+                abort(HTTPStatus.BAD_REQUEST)
+
+            return _save_local_question_submissions(submissions)
 
         if len(submissions) == 1:
             submission_names = [_save_recording(queue_dir, *submissions[0])]
@@ -755,6 +924,124 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         app.logger.info(f"Logged {len(errors)} warning messages")
         return results
 
+
+    def _find_gameplay_question(qid):
+        """Retrieve an eligible gameplay question and its answer."""
+
+        from external_human_readings import (
+            QBASR_BASE_ID,
+            eligibility_query,
+            validate_audio
+        )
+
+        # JEOPARDY_CANONICAL_LOOKUP_V1
+        from jeopardy_question_bank import (
+            is_jeopardy_question_id,
+            JEOPARDY_BASE_ID,
+            JEOPARDY_LAST_ID
+        )
+
+        if is_jeopardy_question_id(qid):
+
+            from jeopardy_gameplay import get_gameplay_question
+
+            # Never fall back to MongoDB for a reserved
+            # Jeopardy canonical question ID.
+            return get_gameplay_question(qid)
+
+        # Prevent malformed values such as floats from
+        # entering the reserved range through int coercion.
+        try:
+            coerced_id = int(qid)
+        except (TypeError, ValueError, OverflowError):
+            coerced_id = None
+
+        if (
+            coerced_id is not None
+            and JEOPARDY_BASE_ID <= coerced_id <= JEOPARDY_LAST_ID
+        ):
+            return None
+
+        if isinstance(qid, bool):
+            return None
+
+        try:
+            qid = int(qid)
+        except (TypeError, ValueError):
+            return None
+
+        if QBASR_BASE_ID <= qid < QBASR_BASE_ID + 5:
+
+            from copy import deepcopy
+
+            # Canonical question lookup is independent
+            # of administrative narration availability.
+            query = eligibility_query()
+
+            query.pop("gameplayEligible", None)
+            query.pop("adminGameplayDisabled", None)
+
+            query["questionId"] = qid
+
+            reference = None
+
+            for reading in qtpm.database[
+                "ExternalHumanReadings"
+            ].find(query):
+
+                candidate_reading = deepcopy(reading)
+
+                # Administrative removal does not invalidate
+                # an otherwise authorized canonical reference.
+                if reading.get("adminGameplayDisabled") is True:
+                    candidate_reading["gameplayEligible"] = True
+                    candidate_reading["adminGameplayDisabled"] = False
+
+                if not validate_audio(candidate_reading):
+                    continue
+
+                candidate = {
+                    "qb_id": qid,
+                    "dataset": "qbasr",
+                    "source": "QBASR",
+                    "sourceDataset": "QBASR",
+                    "sourceQuestionIndex":
+                        reading["sourceQuestionIndex"],
+                    "category": reading["category"],
+                    "transcript": reading["transcript"],
+                    "answer": reading["answer"],
+                    "transcriptHash": reading["transcriptHash"],
+                    "answerHash": reading["answerHash"],
+                    "textOnly": True,
+                    "modality": "text",
+                    "recordingCreditEligible": False
+                }
+
+                if reference is not None:
+
+                    if any(
+                        reference[field] != candidate[field]
+                        for field in [
+                            "transcriptHash",
+                            "answerHash",
+                            "category"
+                        ]
+                    ):
+                        # Conflicting references must not be scored.
+                        return None
+
+                else:
+                    reference = candidate
+
+            # Never fall back to ordinary questions for
+            # a reserved QBASR question ID.
+            return reference
+
+        return qtpm.rec_questions.find_one({
+            "qb_id": qid
+        })
+
+
     @app.route("/answer", methods=["GET"])
     def check_answer():
         """Check if an answer is correct with the BERT answer matcher, or approximate string
@@ -785,7 +1072,7 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 True
             )
 
-        question = qtpm.rec_questions.find_one({"qb_id": int(qid)})
+        question = _find_gameplay_question(qid)
         if not question:
             return _make_err_response(
                 "Could not find question",
@@ -858,7 +1145,7 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
     def get_answer(qid):
         """Get the answer of a question. This is intended for use by a backend component."""
 
-        question = qtpm.rec_questions.find_one({"qb_id": qid})
+        question = _find_gameplay_question(qid)
         if not question:
             return _make_err_response(
                 "Could not find question",
@@ -886,6 +1173,31 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         :param blob_path: The path to a Firebase Cloud Storage object (or an audio ID)
         :return: A response containing the bytes of the audio file
         """
+        audio_id = blob_path.rsplit("/", 1)[-1]
+
+        audio_doc = qtpm.audio.find_one(
+            {"_id": audio_id},
+            {
+                "recType": 1,
+                "userId": 1,
+                "reviewStatus": 1,
+                "source": 1
+            }
+        )
+
+        if audio_doc is not None:
+            is_human_question = (
+                audio_doc.get("recType") == "normal"
+                and audio_doc.get("userId") is not None
+                and audio_doc.get("source") not in ("audita", "qanta")
+            )
+
+            if (
+                is_human_question
+                and audio_doc.get("reviewStatus") != "approved"
+            ):
+                abort(HTTPStatus.FORBIDDEN)
+
         if "/" in blob_path:
             return retrieve_audio_file(blob_path)
         else:
@@ -958,15 +1270,2822 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
 
         return send_file(file, mimetype="audio/wav")
 
-    @app.get("/audio/<audio_id>")
-    def get_audio_endpoint(audio_id):
+    def _require_recording_reviewer():
+        """Require an authenticated administrator."""
         decoded = _verify_id_token()
-        user_id = decoded["uid"]
-        profile = qtpm.users.find_one({"_id": user_id})
-        if profile["permLevel"] != "admin":
+
+        if not isinstance(decoded, dict) or not decoded.get("uid"):
             abort(HTTPStatus.UNAUTHORIZED)
 
+        user_id = decoded["uid"]
+
+        profile = qtpm.users.find_one(
+            {"_id": user_id},
+            {"permLevel": 1}
+        )
+
+        if not profile or profile.get("permLevel") != "admin":
+            abort(HTTPStatus.FORBIDDEN)
+
+        return user_id
+
+
+    def _qbasr_review_collection():
+        return qtpm.database["ExternalHumanReadings"]
+
+
+    def _qbasr_review_candidate(row, reviewer_id, reason=""):
+        """
+        Construct the proposed approved state.
+
+        This function does not modify the database.
+        """
+
+        from copy import deepcopy
+
+        candidate = deepcopy(row)
+        now = datetime.utcnow()
+
+        candidate["reviewStatus"] = "approved"
+        candidate["importStatus"] = "active"
+        candidate["gameplayEligible"] = True
+        candidate["recordingCreditEligible"] = False
+
+        candidate["manualReview"] = {
+            "status": "approved",
+            "validated_at": now.isoformat() + "Z",
+            "method": "manual_listening",
+            "complete_question": True,
+            "clearly_audible": True,
+            "correct_segment_order": True,
+            "matches_reference": True,
+            "no_unwanted_extra_speech": True
+        }
+
+        candidate["verification"]["manualAudioValidated"] = True
+
+        candidate["reviewedAt"] = now
+        candidate["reviewedBy"] = reviewer_id
+        candidate["reviewReason"] = reason.strip()
+        candidate["activatedAt"] = now
+
+        return candidate
+
+
+    def _qbasr_review_audio_valid(row):
+        """
+        Check stored audio integrity without granting approval.
+        """
+
+        from external_human_readings import validate_audio
+
+        if row.get("recordingCreditEligible") is not False:
+            return False
+
+        try:
+            candidate = _qbasr_review_candidate(
+                row,
+                "integrity_check_only"
+            )
+
+            # Private administrator playback validation only.
+            # Do not persist the simulated eligibility.
+            candidate["adminGameplayDisabled"] = False
+            return bool(validate_audio(candidate))
+
+        except (KeyError, TypeError, ValueError):
+            return False
+
+
+    @app.route("/admin/qbasr-recording-reviews", methods=["GET"])
+    def get_qbasr_recording_reviews():
+
+        _require_recording_reviewer()
+
+        status = request.args.get("status", "pending")
+
+        if status not in ("pending", "approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+            page = max(1, int(request.args.get("page", 1)))
+            limit = min(50, max(1, int(request.args.get("limit", 20))))
+        except (TypeError, ValueError):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        collection = _qbasr_review_collection()
+
+        query = {
+            "dataset": "qbasr",
+            "sourceType": "external_research_dataset",
+            "reviewStatus": status,
+            "recordingCreditEligible": False
+        }
+
+        total = collection.count_documents(query)
+
+        rows = collection.find(
+            query,
+            {"audioBytes": 0}
+        ).sort([
+            ("createdAt", -1),
+            ("sourceQuestionIndex", 1),
+            ("sourceSpeakerIndex", 1)
+        ]).skip(
+            (page - 1) * limit
+        ).limit(limit)
+
+        results = []
+
+        for row in rows:
+
+            reading_id = str(row["_id"])
+            verification = row.get("verification") or {}
+
+            created_at = row.get("createdAt")
+
+            # The audio endpoint independently validates the
+            # complete WAV and its hash before serving it.
+            audio_available = collection.count_documents({
+                "_id": row["_id"],
+                "audioBytes": {"$type": "binData"}
+            }) == 1
+
+            results.append({
+                "batchId": "qbasr:" + reading_id,
+                "questionId": str(row["questionId"]),
+                "dataset": "qbasr",
+                "sourceType": "external_research_dataset",
+                "category": row.get("category"),
+                "answer": row.get("answer"),
+                "speakerIndex": row.get("sourceSpeakerIndex"),
+                "referenceType": row.get("referenceType"),
+                "difficulty": None,
+                "submittedAt": (
+                    created_at.isoformat()
+                    if created_at else None
+                ),
+                "reviewStatus": status,
+                "gameplayEligible": (
+                row.get("gameplayEligible") is True
+                and row.get("adminGameplayDisabled", False) is False
+            ),
+            "adminGameplayDisabled": (
+                row.get("adminGameplayDisabled") is True
+            ),
+            "adminGameplayDisabledReason": (
+                row.get("adminGameplayDisabledReason")
+                if row.get("adminGameplayDisabled") is True
+                else None
+            ),
+            "gameplayModerationAvailable": status == "approved",
+            "gameplayReadingId": reading_id,
+            "gameplaySourceType": "qbasr",
+            "gameplayVerificationRegistered": status == "approved",
+                "recordingCreditEligible": False,
+                "sentenceCount": 1,
+                "expectedSentenceCount": 1,
+                "sentences": [{
+                    "audioId": reading_id,
+                    "audioSource": "qbasr",
+                    "index": 0,
+                    "reference": row.get("transcript", ""),
+                    "duration": row.get("duration"),
+                    "audioAvailable": audio_available,
+                    "alignmentStatus": "asr_verified",
+                    "alignmentAccuracy": None,
+                    "fullWER": verification.get("fullWER"),
+                    "maxSegmentWER": verification.get("maxSegmentWER"),
+                    "segmentWERs": verification.get("segmentWERs", [])
+                }]
+            })
+
+        return {
+            "results": results,
+            "page": page,
+            "limit": limit,
+            "total": total
+        }
+
+
+    @app.route("/admin/qbasr-recordings/<reading_id>/audio", methods=["GET"])
+    def get_qbasr_review_audio(reading_id):
+
+        from io import BytesIO
+        from flask import send_file
+
+        _require_recording_reviewer()
+
+        if not re.fullmatch(r"[0-9a-f]{64}", reading_id):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        row = _qbasr_review_collection().find_one({
+            "_id": reading_id,
+            "dataset": "qbasr",
+            "sourceType": "external_research_dataset",
+            "recordingCreditEligible": False,
+            "reviewStatus": {
+                "$in": ["pending", "approved", "rejected"]
+            }
+        })
+
+        if not row:
+            abort(HTTPStatus.NOT_FOUND)
+
+        if not _qbasr_review_audio_valid(row):
+            abort(HTTPStatus.CONFLICT)
+
+        response = send_file(
+            BytesIO(bytes(row["audioBytes"])),
+            mimetype="audio/wav",
+            conditional=False
+        )
+
+        response.headers["Cache-Control"] = "private, no-store"
+
+        return response
+
+
+    @app.route("/admin/qbasr-recording-reviews/<reading_id>", methods=["POST"])
+    def review_qbasr_recording(reading_id):
+
+        from external_human_readings import (
+            eligibility_query,
+            validate_audio
+        )
+
+        reviewer_id = _require_recording_reviewer()
+
+        if not re.fullmatch(r"[0-9a-f]{64}", reading_id):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        payload = request.get_json(silent=True)
+
+        if not isinstance(payload, dict):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        decision = payload.get("decision")
+        reason = payload.get("reason", "")
+
+        if decision not in ("approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        if not isinstance(reason, str) or len(reason) > 2000:
+            abort(HTTPStatus.BAD_REQUEST)
+
+        if decision == "approved":
+            if payload.get("manualListeningConfirmed") is not True:
+                return {
+                    "error": "Confirm that you listened to the complete recording."
+                }, HTTPStatus.BAD_REQUEST
+
+        collection = _qbasr_review_collection()
+
+        with collection.database.client.start_session() as session:
+
+            with session.start_transaction():
+
+                row = collection.find_one({
+                    "_id": reading_id,
+                    "dataset": "qbasr",
+                    "sourceType": "external_research_dataset"
+                }, session=session)
+
+                if row is None:
+                    abort(HTTPStatus.NOT_FOUND)
+
+                if (
+                    row.get("reviewStatus") != "pending"
+                    or row.get("importStatus") != "staged"
+                    or row.get("gameplayEligible") is not False
+                    or row.get("recordingCreditEligible") is not False
+                ):
+                    return {
+                        "error": "Recording is not pending review."
+                    }, HTTPStatus.CONFLICT
+
+                now = datetime.utcnow()
+
+                if decision == "approved":
+
+                    candidate = _qbasr_review_candidate(
+                        row,
+                        reviewer_id,
+                        reason
+                    )
+
+                    if not validate_audio(candidate):
+                        return {
+                            "error": "Audio integrity or reuse authorization validation failed."
+                        }, HTTPStatus.CONFLICT
+
+                    # All approved narrators must agree on the
+                    # same canonical question and answer.
+
+                    from copy import deepcopy
+
+                    reference_query = eligibility_query()
+
+                    reference_query.pop("gameplayEligible", None)
+                    reference_query.pop("adminGameplayDisabled", None)
+
+                    reference_query["questionId"] = row["questionId"]
+
+                    references = list(collection.find(
+                        reference_query,
+                        session=session
+                    ))
+
+                    def valid_canonical_reference(reference):
+
+                        proposed = deepcopy(reference)
+
+                        if reference.get("adminGameplayDisabled") is True:
+                            proposed["gameplayEligible"] = True
+                            proposed["adminGameplayDisabled"] = False
+
+                        return (
+                            validate_audio(proposed)
+                            and proposed.get("transcriptHash")
+                                == row.get("transcriptHash")
+                            and proposed.get("answerHash")
+                                == row.get("answerHash")
+                            and proposed.get("category")
+                                == row.get("category")
+                        )
+
+                    if not references or any(
+                        not valid_canonical_reference(reference)
+                        for reference in references
+                    ):
+                        return {
+                            "error": "Canonical question reference is missing or inconsistent."
+                        }, HTTPStatus.CONFLICT
+
+                    updates = {
+                        "reviewStatus": "approved",
+                        "importStatus": "active",
+                        "gameplayEligible": True,
+                        "recordingCreditEligible": False,
+                        "manualReview": candidate["manualReview"],
+                        "verification.manualAudioValidated": True,
+                        "activatedAt": now,
+                        "reviewedAt": now,
+                        "reviewedBy": reviewer_id,
+                        "reviewReason": reason.strip()
+                    }
+
+                else:
+
+                    updates = {
+                        "reviewStatus": "rejected",
+                        "importStatus": "rejected",
+                        "gameplayEligible": False,
+                        "recordingCreditEligible": False,
+                        "manualReview": {
+                            "status": "rejected",
+                            "validated_at": now.isoformat() + "Z",
+                            "method": "manual_review"
+                        },
+                        "verification.manualAudioValidated": False,
+                        "reviewedAt": now,
+                        "reviewedBy": reviewer_id,
+                        "reviewReason": reason.strip()
+                    }
+
+                result = collection.update_one(
+                    {
+                        "_id": reading_id,
+                        "reviewStatus": "pending",
+                        "importStatus": "staged",
+                        "gameplayEligible": False,
+                        "recordingCreditEligible": False,
+                        "audioHash": row["audioHash"],
+                        "transcriptHash": row["transcriptHash"],
+                        "answerHash": row["answerHash"]
+                    },
+                    {"$set": updates},
+                    session=session
+                )
+
+                if result.modified_count != 1:
+                    abort(HTTPStatus.CONFLICT)
+
+        return {
+            "batchId": "qbasr:" + reading_id,
+            "reviewStatus": decision,
+            "gameplayEligible": decision == "approved",
+            "updatedRecordings": 1,
+            "recordingPointsAwarded": 0
+        }
+
+
+
+
+    def _validate_participant_restoration(reading):
+
+        import hashlib
+        from external_human_readings import text_hash
+
+        if reading.get("schemaVersion") != 1:
+            return False
+
+        if reading.get("reviewStatus") != "approved":
+            return False
+
+        if reading.get("reuseConsentConfirmed") is not True:
+            return False
+
+        verification = reading.get("verification") or {}
+
+        if (
+            verification.get("transcriptMatched") is not True
+            or verification.get("completeRecording") is not True
+        ):
+            return False
+
+        contributor = reading.get("contributorId")
+
+        if contributor is None:
+            return False
+
+        profile = qtpm.users.find_one(
+            {"_id": contributor},
+            {"consented": 1, "permLevel": 1}
+        )
+
+        if (
+            not profile
+            or profile.get("consented") is not True
+            or profile.get("permLevel") == "banned"
+        ):
+            return False
+
+        from jeopardy_question_bank import (
+            is_jeopardy_question_id
+        )
+
+        qid = reading.get("questionId")
+
+        if reading.get("dataset") == "jeopardy":
+
+            from jeopardy_recording import (
+                get_recording_question
+            )
+
+            if not is_jeopardy_question_id(qid):
+                return False
+
+            if str(reading.get("historicalQuestionId")) != str(qid):
+                return False
+
+            question = get_recording_question(qid)
+
+        else:
+
+            if is_jeopardy_question_id(qid):
+                return False
+
+            question = qtpm.rec_questions.find_one({
+                "qb_id": qid,
+                "dataset": reading.get("dataset")
+            })
+
+        if not question:
+            return False
+
+        if (
+            text_hash(question.get("transcript"))
+                != reading.get("transcriptHash")
+            or text_hash(question.get("answer"))
+                != reading.get("answerHash")
+        ):
+            return False
+
+        audio_ids = reading.get("audioIds")
+        hashes = reading.get("audioHashes")
+
+        if (
+            not isinstance(audio_ids, list)
+            or not audio_ids
+            or not all(isinstance(a, str) for a in audio_ids)
+            or len(audio_ids) != len(set(audio_ids))
+            or not isinstance(hashes, list)
+            or len(hashes) != len(audio_ids)
+        ):
+            return False
+
+        from human_reading_verifier import reference_segments
+
+        try:
+            expected = len(reference_segments(question))
+        except (TypeError, ValueError):
+            return False
+
+        if len(audio_ids) != expected:
+            return False
+
+        for index, (aid, expected_hash) in enumerate(
+            zip(audio_ids, hashes)
+        ):
+
+            if (
+                not isinstance(expected_hash, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
+            ):
+                return False
+
+            recording = qtpm.audio.find_one({
+                "_id": aid,
+                "recType": "normal",
+                "userId": contributor,
+                "reviewStatus": "approved",
+                "source": {"$nin": ["audita", "qanta"]}
+            })
+
+            if not recording:
+                return False
+
+            if (
+                type(recording.get("tokenizationId")) is not int
+                or recording["tokenizationId"] != index
+                or str(recording.get("qb_id"))
+                    != str(reading.get("historicalQuestionId"))
+                or str(recording.get("batchUUID") or recording["_id"])
+                    != str(reading.get("batchId"))
+            ):
+                return False
+
+            if not audio_exists(qtpm.fs, aid):
+                return False
+
+            try:
+
+                raw_audio = read_audio(
+                    qtpm.fs,
+                    aid,
+                    max_bytes=32 * 1024 * 1024
+                )
+
+                if not raw_audio:
+                    return False
+
+                actual_hash = hashlib.sha256(
+                    raw_audio
+                ).hexdigest()
+
+            except Exception:
+                return False
+
+            if actual_hash != expected_hash:
+                return False
+
+        return True
+
+
+    def _validate_external_restoration(row):
+
+        from copy import deepcopy
+        from external_human_readings import (
+            eligibility_query,
+            validate_audio
+        )
+
+        candidate = deepcopy(row)
+
+        candidate["gameplayEligible"] = True
+        candidate["adminGameplayDisabled"] = False
+
+        if not validate_audio(candidate):
+            return False
+
+        if (
+            not isinstance(candidate.get("category"), str)
+            or not candidate["category"].strip()
+        ):
+            return False
+
+        reference_query = eligibility_query()
+
+        reference_query.pop("gameplayEligible", None)
+        reference_query.pop("adminGameplayDisabled", None)
+
+        reference_query["questionId"] = row["questionId"]
+        reference_query["_id"] = {"$ne": row["_id"]}
+
+        references = qtpm.database[
+            "ExternalHumanReadings"
+        ].find(reference_query)
+
+        for reference in references:
+
+            proposed = deepcopy(reference)
+
+            if reference.get("adminGameplayDisabled") is True:
+                proposed["gameplayEligible"] = True
+                proposed["adminGameplayDisabled"] = False
+
+            if not validate_audio(proposed):
+                return False
+
+            if any(
+                reference.get(field) != row.get(field)
+                for field in [
+                    "transcriptHash",
+                    "answerHash",
+                    "category"
+                ]
+            ):
+                return False
+
+        # Restoration remains possible when all other
+        # narrators of this question are disabled.
+        return True
+
+
+
+    def _moderate_unverified_submission(job_id, action, reason, reviewer_id):
+
+        import hashlib
+        import json
+
+        from human_reading_verifier import (
+            reference_segments,
+            text_hash
+        )
+
+        queue = qtpm.database["HumanReadingVerificationQueue"]
+        verified = qtpm.database["VerifiedHumanReadings"]
+
+        def transaction_callback(session):
+
+            job = queue.find_one(
+                {"_id": job_id},
+                session=session
+            )
+
+            if not job:
+                abort(HTTPStatus.NOT_FOUND)
+
+            if (
+                job.get("schemaVersion") != 1
+                or job.get("dataset") not in (
+                    "audita", "qanta", "jeopardy"
+                )
+            ):
+                abort(HTTPStatus.CONFLICT)
+
+            audio_ids = job.get("audioIds")
+
+            if (
+                not isinstance(audio_ids, list)
+                or not audio_ids
+                or not all(isinstance(a, str) for a in audio_ids)
+                or len(audio_ids) != len(set(audio_ids))
+            ):
+                abort(HTTPStatus.CONFLICT)
+
+            expected_id = hashlib.sha256(
+                json.dumps(
+                    [str(job["questionId"]), audio_ids],
+                    separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()
+
+            if expected_id != job_id:
+                abort(HTTPStatus.CONFLICT)
+
+            registered = verified.find_one({
+                "contributorId": job["contributorId"],
+                "batchId": job["batchId"],
+                "audioIds": audio_ids,
+                "dataset": job["dataset"]
+            }, session=session)
+
+            if registered and not (
+                registered.get("reviewRejected") is True
+                and registered.get("gameplayEligible") is False
+                and registered.get("reviewStatus") == "rejected"
+            ):
+
+                return {
+                    "error": (
+                        "This submission has completed verification. "
+                        "Refresh the review page before moderating it."
+                    )
+                }, HTTPStatus.CONFLICT
+
+            audio_query = {
+                "_id": {"$in": audio_ids},
+                "userId": job["contributorId"],
+                "qb_id": job["questionId"],
+                "reviewStatus": "approved",
+                "recType": "normal",
+                "source": {"$nin": ["audita", "qanta"]}
+            }
+
+            recordings = list(
+                qtpm.audio.find(
+                    audio_query,
+                    session=session
+                )
+            )
+
+            if len(recordings) != len(audio_ids):
+                abort(HTTPStatus.CONFLICT)
+
+            by_id = {
+                doc["_id"]: doc
+                for doc in recordings
+            }
+
+            for index, aid in enumerate(audio_ids):
+
+                doc = by_id[aid]
+
+                if (
+                    type(doc.get("tokenizationId")) is not int
+                    or doc["tokenizationId"] != index
+                    or str(doc.get("batchUUID") or doc["_id"])
+                        != job["batchId"]
+                ):
+                    abort(HTTPStatus.CONFLICT)
+
+            flags = [
+                doc.get("adminGameplayDisabled", False)
+                for doc in recordings
+            ]
+
+            if not all(type(flag) is bool for flag in flags):
+                abort(HTTPStatus.CONFLICT)
+
+            if len(set(flags)) != 1:
+                abort(HTTPStatus.CONFLICT)
+
+            disabled = flags[0]
+
+            if action == "disable" and disabled:
+                abort(HTTPStatus.CONFLICT)
+
+            if action == "restore" and not disabled:
+                abort(HTTPStatus.CONFLICT)
+
+            if action == "restore":
+
+                profile = qtpm.users.find_one(
+                    {"_id": job["contributorId"]},
+                    {"consented": 1, "permLevel": 1},
+                    session=session
+                )
+
+                if (
+                    not profile
+                    or profile.get("consented") is not True
+                    or profile.get("permLevel") == "banned"
+                ):
+                    abort(HTTPStatus.CONFLICT)
+
+                from jeopardy_question_bank import (
+                    is_jeopardy_question_id
+                )
+
+                qid = job["questionId"]
+
+                if job["dataset"] == "jeopardy":
+
+                    from jeopardy_recording import (
+                        get_recording_question
+                    )
+
+                    if not is_jeopardy_question_id(qid):
+                        abort(HTTPStatus.CONFLICT)
+
+                    question = get_recording_question(qid)
+
+                else:
+
+                    if is_jeopardy_question_id(qid):
+                        abort(HTTPStatus.CONFLICT)
+
+                    question = qtpm.rec_questions.find_one({
+                        "qb_id": qid,
+                        "dataset": job["dataset"]
+                    }, session=session)
+
+                if not question:
+                    abort(HTTPStatus.CONFLICT)
+
+                if (
+                    text_hash(question.get("transcript"))
+                        != job.get("transcriptHash")
+                    or text_hash(question.get("answer"))
+                        != job.get("answerHash")
+                ):
+                    abort(HTTPStatus.CONFLICT)
+
+                try:
+                    references = reference_segments(question)
+                except (TypeError, ValueError):
+                    abort(HTTPStatus.CONFLICT)
+
+                if (
+                    len(references) != len(audio_ids)
+                    or len(references) != job.get("expectedSegments")
+                ):
+                    abort(HTTPStatus.CONFLICT)
+
+                if not all(
+                    audio_exists(qtpm.fs, aid)
+                    for aid in audio_ids
+                ):
+                    abort(HTTPStatus.CONFLICT)
+
+            now = datetime.utcnow()
+            target_disabled = action == "disable"
+
+            event = {
+                "action": action,
+                "reviewedBy": reviewer_id,
+                "reviewedAt": now,
+                "reason": reason
+            }
+
+            queue_updates = {
+                "status": (
+                    "admin_blocked"
+                    if target_disabled
+                    else "pending"
+                ),
+                "adminGameplayDisabled": target_disabled,
+                "gameplayEligible": False,
+                "updatedAt": now,
+                "gameplayModeratedAt": now,
+                "gameplayModeratedBy": reviewer_id,
+                "gameplayModerationReason": reason
+            }
+
+            if not target_disabled:
+                queue_updates["attempts"] = 0
+
+            # Write the queue document first. The verification
+            # worker also writes this document transactionally.
+            # This invalidates any in-flight verification lease.
+            result = queue.update_one(
+                {"_id": job_id},
+                {
+                    "$set": queue_updates,
+                    "$unset": {
+                        "leaseToken": "",
+                        "leaseExpiresAt": "",
+                        "nextAttemptAt": "",
+                        "completedAt": "",
+                        "failureReason": ""
+                    },
+                    "$push": {
+                        "gameplayModerationHistory": event
+                    }
+                },
+                session=session
+            )
+
+            if result.matched_count != 1:
+                abort(HTTPStatus.CONFLICT)
+
+            audio_updates = {
+                "adminGameplayDisabled": target_disabled,
+                "gameplayModeratedAt": now,
+                "gameplayModeratedBy": reviewer_id,
+                "gameplayModerationReason": reason
+            }
+
+            if target_disabled:
+                audio_updates["adminGameplayDisabledReason"] = reason
+
+            result = qtpm.audio.update_many(
+                audio_query,
+                {
+                    "$set": audio_updates,
+                    "$push": {
+                        "gameplayModerationHistory": event
+                    }
+                },
+                session=session
+            )
+
+            if result.matched_count != len(audio_ids):
+                abort(HTTPStatus.CONFLICT)
+
+            if registered is not None:
+
+                registry_result = verified.update_one(
+                    {
+                        "_id": registered["_id"],
+                        "reviewRejected": True,
+                        "reviewStatus": "rejected",
+                        "gameplayEligible": False
+                    },
+                    {
+                        "$set": {
+                            "adminGameplayDisabled": target_disabled,
+                            "gameplayEligible": False,
+                            "gameplayModeratedAt": now,
+                            "gameplayModeratedBy": reviewer_id,
+                            "gameplayModerationReason": reason
+                        },
+                        "$push": {
+                            "gameplayModerationHistory": event
+                        }
+                    },
+                    session=session
+                )
+
+                if registry_result.matched_count != 1:
+                    abort(HTTPStatus.CONFLICT)
+
+            return {
+                "readingId": job_id,
+                "sourceType": "participant_batch",
+                "reviewStatus": "approved",
+                "gameplayEligible": False,
+                "adminGameplayDisabled": target_disabled,
+                "verificationQueued": not target_disabled,
+                "action": action,
+                "recordingPointsChanged": 0
+            }
+
+        with queue.database.client.start_session() as session:
+
+            return session.with_transaction(
+                transaction_callback
+            )
+
+
+
+    @app.route(
+        "/admin/human-recordings/<source_type>/<reading_id>/gameplay",
+        methods=["POST"]
+    )
+    def moderate_human_recording(source_type, reading_id):
+
+        reviewer_id = _require_recording_reviewer()
+
+        if source_type not in (
+            "participant",
+            "participant_batch",
+            "qbasr",
+            "jeopardy"
+        ):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        if not re.fullmatch(r"[0-9a-f]{64}", reading_id):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        payload = request.get_json(silent=True)
+
+        if not isinstance(payload, dict):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        action = payload.get("action")
+        reason = payload.get("reason", "")
+
+        if action not in ("disable", "restore"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        if not isinstance(reason, str) or len(reason) > 2000:
+            abort(HTTPStatus.BAD_REQUEST)
+
+        reason = reason.strip()
+
+        if action == "disable" and not reason:
+            return {
+                "error": "Provide a reason for removing this recording."
+            }, HTTPStatus.BAD_REQUEST
+
+        if source_type == "jeopardy":
+
+            import jeopardy_admin_reviews as reviews
+
+            try:
+
+                return reviews.moderate(
+                    reading_id,
+                    action,
+                    reason,
+                    reviewer_id
+                )
+
+            except reviews.ReviewConflict as exc:
+
+                return {"error": str(exc)}, HTTPStatus.CONFLICT
+
+            except KeyError:
+
+                abort(HTTPStatus.NOT_FOUND)
+
+            except (TypeError, ValueError) as exc:
+
+                return {"error": str(exc)}, HTTPStatus.BAD_REQUEST
+
+            except (OSError, RuntimeError, EOFError):
+
+                return {
+                    "error": "Jeopardy moderation could not be completed."
+                }, HTTPStatus.CONFLICT
+
+        if source_type == "participant_batch":
+
+            return _moderate_unverified_submission(
+                reading_id,
+                action,
+                reason,
+                reviewer_id
+            )
+
+        collection_name = (
+            "ExternalHumanReadings"
+            if source_type == "qbasr"
+            else "VerifiedHumanReadings"
+        )
+
+        collection = qtpm.database[collection_name]
+
+        query = {
+            "_id": reading_id,
+            "reviewStatus": "approved"
+        }
+
+        if source_type == "qbasr":
+            query["dataset"] = "qbasr"
+            query["recordingCreditEligible"] = False
+        else:
+            # Review rejection cannot be bypassed through
+            # independent gameplay moderation.
+            query["reviewRejected"] = {"$ne": True}
+
+        row = collection.find_one(query)
+
+        if row is None:
+            abort(HTTPStatus.NOT_FOUND)
+
+        disabled = row.get("adminGameplayDisabled", False)
+
+        if type(disabled) is not bool:
+            abort(HTTPStatus.CONFLICT)
+
+        if action == "disable":
+
+            if disabled:
+                return {
+                    "error": "Recording is already administratively disabled."
+                }, HTTPStatus.CONFLICT
+
+            target_disabled = True
+            target_eligible = False
+
+        else:
+
+            if not disabled:
+                return {
+                    "error": "Recording is not administratively disabled."
+                }, HTTPStatus.CONFLICT
+
+            valid = (
+                _validate_external_restoration(row)
+                if source_type == "qbasr"
+                else _validate_participant_restoration(row)
+            )
+
+            if not valid:
+                return {
+                    "error": (
+                        "Restoration failed. Audio integrity, "
+                        "reference consistency, consent, or "
+                        "verification requirements are not satisfied."
+                    )
+                }, HTTPStatus.CONFLICT
+
+            target_disabled = False
+            target_eligible = True
+
+        now = datetime.utcnow()
+
+        event = {
+            "action": action,
+            "reviewedBy": reviewer_id,
+            "reviewedAt": now,
+            "reason": reason
+        }
+
+        updates = {
+            "adminGameplayDisabled": target_disabled,
+            "gameplayEligible": target_eligible,
+            "gameplayModeratedAt": now,
+            "gameplayModeratedBy": reviewer_id,
+            "gameplayModerationReason": reason
+        }
+
+        if action == "disable":
+
+            updates["adminGameplayDisabledAt"] = now
+            updates["adminGameplayDisabledBy"] = reviewer_id
+            updates["adminGameplayDisabledReason"] = reason
+
+        else:
+
+            updates["gameplayRestoredAt"] = now
+            updates["gameplayRestoredBy"] = reviewer_id
+
+        # Compare the observed state to prevent stale requests
+        # from overwriting a newer moderation decision.
+
+        guarded_query = {
+            **query,
+            "adminGameplayDisabled": (
+                True if disabled else {"$ne": True}
+            ),
+            "gameplayEligible": row.get("gameplayEligible"),
+            "transcriptHash": row.get("transcriptHash"),
+            "answerHash": row.get("answerHash")
+        }
+
+        if "gameplayModeratedAt" in row:
+            guarded_query["gameplayModeratedAt"] = row["gameplayModeratedAt"]
+        else:
+            guarded_query["gameplayModeratedAt"] = {"$exists": False}
+
+        if source_type == "qbasr":
+
+            guarded_query["audioHash"] = row["audioHash"]
+            guarded_query["importStatus"] = row["importStatus"]
+
+        else:
+
+            guarded_query["audioIds"] = row["audioIds"]
+            guarded_query["audioHashes"] = row["audioHashes"]
+
+        result = collection.update_one(
+            guarded_query,
+            {
+                "$set": updates,
+                "$push": {
+                    "gameplayModerationHistory": event
+                }
+            }
+        )
+
+        if result.modified_count != 1:
+            abort(HTTPStatus.CONFLICT)
+
+        return {
+            "readingId": reading_id,
+            "sourceType": source_type,
+            "reviewStatus": "approved",
+            "gameplayEligible": target_eligible,
+            "adminGameplayDisabled": target_disabled,
+            "action": action,
+            "recordingPointsChanged": 0
+        }
+
+
+    # JEOPARDY_ADMIN_REVIEW_V1
+
+    @app.route("/admin/jeopardy-recording-reviews", methods=["GET"])
+    def get_jeopardy_recording_reviews():
+
+        import jeopardy_admin_reviews as reviews
+
+        _require_recording_reviewer()
+
+        status = request.args.get("status", "pending")
+
+        if status not in ("pending", "approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+
+            page = max(1, int(request.args.get("page", 1)))
+
+            limit = min(
+                50,
+                max(1, int(request.args.get("limit", 20)))
+            )
+
+            return reviews.list_reviews(
+                status=status,
+                page=page,
+                limit=limit
+            )
+
+        except reviews.ReviewConflict as exc:
+
+            return {"error": str(exc)}, HTTPStatus.CONFLICT
+
+        except (TypeError, ValueError):
+
+            abort(HTTPStatus.BAD_REQUEST)
+
+
+    @app.route(
+        "/admin/jeopardy-recordings/<reading_id>/audio",
+        methods=["GET"]
+    )
+    def get_jeopardy_review_audio(reading_id):
+
+        from io import BytesIO
+        from flask import send_file
+
+        import jeopardy_admin_reviews as reviews
+
+        _require_recording_reviewer()
+
+        if not reviews.validate_reading_id(reading_id):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+
+            raw = reviews.get_review_audio(reading_id)
+
+        except (OSError, ValueError, RuntimeError, EOFError):
+
+            abort(HTTPStatus.CONFLICT)
+
+        if raw is None:
+            abort(HTTPStatus.NOT_FOUND)
+
+        response = send_file(
+            BytesIO(raw),
+            mimetype="audio/wav",
+            conditional=False
+        )
+
+        response.headers["Cache-Control"] = "private, no-store"
+
+        return response
+
+
+    @app.route(
+        "/admin/jeopardy-recording-reviews/<reading_id>",
+        methods=["POST"]
+    )
+    def review_jeopardy_recording(reading_id):
+
+        import jeopardy_admin_reviews as reviews
+
+        reviewer_id = _require_recording_reviewer()
+
+        if not reviews.validate_reading_id(reading_id):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        payload = request.get_json(silent=True)
+
+        if not isinstance(payload, dict):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+
+            return reviews.decide(
+                reading_id=reading_id,
+                decision=payload.get("decision"),
+                reason=payload.get("reason", ""),
+                reviewer_id=reviewer_id,
+                manual_listening_confirmed=payload.get(
+                    "manualListeningConfirmed"
+                ),
+                question_suitability_confirmed=payload.get(
+                    "questionSuitabilityConfirmed"
+                ),
+                warning_override_confirmed=payload.get(
+                    "warningOverrideConfirmed"
+                ),
+                warning_override_reason=payload.get(
+                    "warningOverrideReason", ""
+                ),
+                presentation_override_confirmed=payload.get(
+                    "presentationOverrideConfirmed"
+                ),
+                additional_narration=payload.get(
+                    "additionalNarration", ""
+                )
+            )
+
+        except reviews.ReviewConflict as exc:
+
+            return {"error": str(exc)}, HTTPStatus.CONFLICT
+
+        except KeyError:
+
+            abort(HTTPStatus.NOT_FOUND)
+
+        except (TypeError, ValueError) as exc:
+
+            return {"error": str(exc)}, HTTPStatus.BAD_REQUEST
+
+        except (OSError, RuntimeError, EOFError):
+
+            return {
+                "error": "Recording review could not be safely saved."
+            }, HTTPStatus.CONFLICT
+
+
+    @app.route("/admin/unified-recording-reviews", methods=["GET"])
+    def get_unified_recording_reviews():
+
+        from flask import current_app
+
+        _require_recording_reviewer()
+
+        status = request.args.get("status", "pending")
+
+        if status not in ("pending", "approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+            page = max(1, int(request.args.get("page", 1)))
+            limit = min(50, max(1, int(request.args.get("limit", 20))))
+        except (TypeError, ValueError):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        offset = (page - 1) * limit
+
+        headers = {}
+
+        authorization = request.headers.get("Authorization")
+
+        if authorization:
+            headers["Authorization"] = authorization
+
+        def get_source_page(handler, source_page):
+
+            with current_app.test_request_context(
+                query_string={
+                    "status": status,
+                    "page": source_page,
+                    "limit": 50
+                },
+                headers=headers
+            ):
+                result = handler()
+
+            return result
+
+        # Keep a stable source order and paginate across both
+        # sources without loading every historical submission.
+
+        participant_first = get_source_page(
+            get_recording_reviews,
+            1
+        )
+
+        external_first = get_source_page(
+            get_qbasr_recording_reviews,
+            1
+        )
+
+        jeopardy_first = get_source_page(
+            get_jeopardy_recording_reviews,
+            1
+        )
+
+        if not isinstance(jeopardy_first, dict):
+            return jeopardy_first
+
+        participant_total = participant_first["total"]
+        external_total = external_first["total"]
+        jeopardy_total = jeopardy_first["total"]
+
+        def get_slice(handler, first, start, count):
+
+            if count <= 0:
+                return []
+
+            rows = []
+            current_offset = start
+
+            while len(rows) < count:
+
+                source_page = current_offset // 50 + 1
+                local_offset = current_offset % 50
+
+                result = (
+                    first if source_page == 1
+                    else get_source_page(handler, source_page)
+                )
+
+                available = result["results"][local_offset:]
+
+                if not available:
+                    break
+
+                selected = available[:count - len(rows)]
+
+                rows.extend(selected)
+                current_offset += len(selected)
+
+                if len(result["results"]) < 50:
+                    break
+
+            return rows
+
+        from local_question_storage import list_batches, local_review_cards
+
+        local_rows = list_batches(status)
+        local_total = len(local_rows)
+
+        results = local_review_cards(
+            status,
+            local_rows[offset:offset + limit],
+            qtpm.database
+        )
+
+        offset = max(0, offset - local_total)
+
+        if len(results) < limit and offset < participant_total:
+
+            participant_count = min(
+                limit - len(results),
+                participant_total - offset
+            )
+
+            results.extend(
+                get_slice(
+                    get_recording_reviews,
+                    participant_first,
+                    offset,
+                    participant_count
+                )
+            )
+
+        remaining = limit - len(results)
+
+        if remaining > 0:
+
+            external_offset = max(
+                0,
+                offset - participant_total
+            )
+
+            if external_offset < external_total:
+
+                results.extend(
+                    get_slice(
+                        get_qbasr_recording_reviews,
+                        external_first,
+                        external_offset,
+                        min(
+                            remaining,
+                            external_total - external_offset
+                        )
+                    )
+                )
+
+        remaining = limit - len(results)
+
+        if remaining > 0:
+
+            jeopardy_offset = max(
+                0,
+                offset - participant_total - external_total
+            )
+
+            if jeopardy_offset < jeopardy_total:
+
+                results.extend(
+                    get_slice(
+                        get_jeopardy_recording_reviews,
+                        jeopardy_first,
+                        jeopardy_offset,
+                        remaining
+                    )
+                )
+
+        return {
+            "results": results,
+            "page": page,
+            "limit": limit,
+            "total": (
+                local_total + participant_total
+                + external_total
+                + jeopardy_total
+            ),
+            "sourceCounts": {
+                "participant": local_total + participant_total,
+                "qbasr": external_total,
+                "jeopardy": jeopardy_total
+            }
+        }
+
+
+
+    @app.get("/admin/local-recording-reviews")
+    def local_recording_reviews():
+        _require_recording_reviewer()
+        from local_question_storage import list_batches
+
+        status = request.args.get("status", "pending")
+        if status not in ("pending", "approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        results = list_batches(status)
+
+        return {
+            "results": [
+                {k: v for k, v in row.items()
+                 if k not in ("userId", "reviewedBy")}
+                for row in results
+            ],
+            "total": len(results)
+        }
+
+
+    @app.get("/admin/local-recording-reviews/<batch_id>/audio/<int:index>")
+    def local_recording_audio(batch_id, index):
+        _require_recording_reviewer()
+        from flask import send_file
+        from local_question_storage import ROOT, read_batch
+
+        try:
+            data = read_batch(batch_id)
+        except FileNotFoundError:
+            abort(HTTPStatus.NOT_FOUND)
+
+        if not 0 <= index < data["sentenceCount"]:
+            abort(HTTPStatus.NOT_FOUND)
+
+        path = ROOT / batch_id / f"{index}.wav"
+
+        if not path.is_file():
+            abort(HTTPStatus.NOT_FOUND)
+
+        response = send_file(path, mimetype="audio/wav")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+    @app.post("/admin/local-recording-reviews/<batch_id>")
+    def local_recording_decision(batch_id):
+        reviewer = _require_recording_reviewer()
+        from local_question_storage import review_batch
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        reason = payload.get("reason", "")
+        if not isinstance(reason, str) or len(reason) > 2000:
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+            data = review_batch(
+                batch_id,
+                payload.get("decision"),
+                reviewer,
+                payload.get("previous"),
+                reason
+            )
+        except FileNotFoundError:
+            abort(HTTPStatus.NOT_FOUND)
+        except ValueError:
+            abort(HTTPStatus.BAD_REQUEST)
+        except RuntimeError:
+            abort(HTTPStatus.CONFLICT)
+
+
+        with availability_lock:
+            availability_cache["dirty"] = True
+
+        return {"reviewStatus": data["reviewStatus"]}
+
+
+    @app.get("/admin/recording-reviews")
+    def get_recording_reviews():
+        """List question recording batches for manual inspection."""
+        _require_recording_reviewer()
+
+        status = request.args.get("status", "pending")
+
+        if status not in ("pending", "approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        try:
+            page = max(1, int(request.args.get("page", 1)))
+            limit = min(50, max(1, int(request.args.get("limit", 20))))
+        except (TypeError, ValueError):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        query = {
+            "recType": "normal",
+            "reviewStatus": status,
+            "userId": {"$exists": True, "$ne": None},
+            "source": {"$nin": ["audita", "qanta"]}
+        }
+
+
+        from local_question_storage import linked_legacy_audio_ids
+
+        query["_id"] = {"$nin": linked_legacy_audio_ids()}
+
+        pipeline = [
+            {"$match": query},
+            {"$group": {
+                "_id": {"$ifNull": ["$batchUUID", "$_id"]},
+                "submittedAt": {"$max": "$submittedAt"},
+                "questionId": {"$first": "$qb_id"},
+                "userId": {"$first": "$userId"},
+                "sentences": {"$sum": 1}
+            }},
+            {"$sort": {"submittedAt": -1, "_id": 1}},
+            {"$facet": {
+                "results": [
+                    {"$skip": (page - 1) * limit},
+                    {"$limit": limit}
+                ],
+                "total": [{"$count": "count"}]
+            }}
+        ]
+
+        result = next(qtpm.audio.aggregate(pipeline), {})
+        batches = result.get("results", [])
+        total = result.get("total", [])
+        results = []
+
+        for batch in batches:
+            batch_id = batch["_id"]
+            qid = batch["questionId"]
+
+            from jeopardy_question_bank import (
+                is_jeopardy_question_id
+            )
+
+            if is_jeopardy_question_id(qid):
+
+                from jeopardy_recording import (
+                    get_recording_question
+                )
+
+                question = get_recording_question(qid)
+
+                # Preserve dataset identification even if
+                # recording authorization has been revoked.
+                if question is None:
+                    question = {"dataset": "jeopardy"}
+
+            else:
+
+                question = qtpm.rec_questions.find_one(
+                    {"qb_id": qid}
+                )
+
+                if question is None:
+                    question = qtpm.unrec_questions.find_one(
+                        {"qb_id": qid}
+                    )
+
+            question = question or {}
+            transcript = question.get("transcript") or ""
+            tokenizations = question.get("tokenizations") or []
+
+            recordings = list(qtpm.audio.find({
+                **query,
+                "qb_id": qid,
+                "userId": batch["userId"],
+                "$or": [
+                    {"batchUUID": batch_id},
+                    {"_id": batch_id}
+                ]
+            }).sort("tokenizationId", 1))
+
+            sentences = []
+
+            for recording in recordings:
+                index = recording.get("tokenizationId", 0)
+                reference = transcript
+
+                if isinstance(index, int) and 0 <= index < len(tokenizations):
+                    start, end = tokenizations[index]
+                    reference = transcript[start:end]
+
+                sentences.append({
+                    "audioId": str(recording["_id"]),
+                    "index": index,
+                    "reference": reference,
+                    "duration": recording.get("duration"),
+                    "audioAvailable": audio_exists(qtpm.fs, recording["_id"]),
+                    "alignmentStatus": recording.get(
+                        "alignmentStatus", "unknown"
+                    ),
+                    "alignmentAccuracy": recording.get(
+                        "alignmentAccuracy"
+                    )
+                })
+
+            submitted_at = batch.get("submittedAt")
+
+            verified_reading = None
+
+            if status == "approved":
+
+                ordered_audio_ids = [
+                    sentence["audioId"]
+                    for sentence in sentences
+                ]
+
+                candidates = list(
+                    qtpm.database["VerifiedHumanReadings"].find(
+                        {
+                            "contributorId": batch["userId"],
+                            "batchId": str(batch_id),
+                            "audioIds": ordered_audio_ids,
+                            "reviewStatus": "approved",
+                            "dataset": question.get("dataset")
+                        },
+                        {
+                            "_id": 1,
+                            "gameplayEligible": 1,
+                            "reuseConsentConfirmed": 1,
+                            "adminGameplayDisabled": 1,
+                            "adminGameplayDisabledReason": 1,
+                            "verification": 1
+                        }
+                    ).limit(2)
+                )
+
+                if len(candidates) == 1:
+                    verified_reading = candidates[0]
+
+            verification_job = None
+
+            if (
+                status == "approved"
+                and verified_reading is None
+                and len(candidates) == 0
+                and recordings
+            ):
+
+                import hashlib
+                import json
+
+                job_id = hashlib.sha256(
+                    json.dumps(
+                        [str(qid), ordered_audio_ids],
+                        separators=(",", ":")
+                    ).encode("utf-8")
+                ).hexdigest()
+
+                verification_job = qtpm.database[
+                    "HumanReadingVerificationQueue"
+                ].find_one({
+                    "_id": job_id,
+                    "schemaVersion": 1,
+                    "questionId": qid,
+                    "contributorId": batch["userId"],
+                    "batchId": str(batch_id),
+                    "dataset": question.get("dataset"),
+                    "audioIds": ordered_audio_ids
+                }, {
+                    "_id": 1,
+                    "status": 1,
+                    "adminGameplayDisabled": 1,
+                    "gameplayModerationReason": 1
+                })
+
+            reading = verified_reading or {}
+
+            blocked_audio = next(
+                (
+                    recording
+                    for recording in recordings
+                    if recording.get("adminGameplayDisabled") is True
+                ),
+                None
+            )
+
+            disabled = (
+                reading.get("adminGameplayDisabled") is True
+                or blocked_audio is not None
+                or (
+                    verification_job is not None
+                    and verification_job.get("adminGameplayDisabled") is True
+                )
+            )
+
+            moderation_reason = (
+                reading.get("adminGameplayDisabledReason")
+                or (blocked_audio or {}).get(
+                    "adminGameplayDisabledReason"
+                )
+                or (verification_job or {}).get(
+                    "gameplayModerationReason"
+                )
+            )
+
+            moderation_id = (
+                str(verified_reading["_id"])
+                if verified_reading is not None
+                else str(verification_job["_id"])
+                if verification_job is not None
+                else None
+            )
+
+            review_revisions = [
+                recording.get("reviewRevision")
+                for recording in recordings
+            ]
+
+            revision_consistent = (
+                bool(review_revisions)
+                and all(
+                    revision is None or isinstance(revision, str)
+                    for revision in review_revisions
+                )
+                and all(
+                    revision == review_revisions[0]
+                    for revision in review_revisions
+                )
+            )
+
+            results.append({
+                "reviewRevision": (
+                    review_revisions[0]
+                    if revision_consistent else None
+                ),
+                "reviewReversalAvailable": revision_consistent,
+                "batchId": str(batch_id),
+                "questionId": str(qid),
+                "dataset": question.get("dataset"),
+                "category": (
+                    question.get("originalCategory")
+                    if question.get("dataset") == "jeopardy"
+                    else question.get("category")
+                ) or question.get("category"),
+                "difficulty": question.get("recDifficulty"),
+                "submittedAt": (
+                    submitted_at.isoformat()
+                    if submitted_at else None
+                ),
+                "reviewStatus": status,
+                "gameplayEligible": (
+                    status == "approved"
+                    and reading.get("gameplayEligible") is True
+                    and reading.get("reuseConsentConfirmed") is True
+                    and reading.get("reviewRejected") is not True
+                    and not disabled
+                ),
+                "adminGameplayDisabled": disabled,
+                "adminGameplayDisabledReason": (
+                    moderation_reason if disabled else None
+                ),
+                "gameplayModerationAvailable": (
+                    status == "approved"
+                    and moderation_id is not None
+                    and reading.get("reviewRejected") is not True
+                ),
+                "gameplayReadingId": moderation_id,
+                "gameplaySourceType": (
+                    "participant"
+                    if verified_reading is not None
+                    else "participant_batch"
+                ),
+                "gameplayVerificationStatus": (
+                    "registered"
+                    if verified_reading is not None
+                    else (verification_job or {}).get(
+                        "status", "not_queued"
+                    )
+                ),
+                "gameplayVerification": {
+                    key: reading.get("verification", {}).get(key)
+                    for key in (
+                        "fullWER",
+                        "segmentWERs",
+                        "model",
+                        "transcriptMatched",
+                        "completeRecording"
+                    )
+                } if verified_reading is not None else None,
+                "gameplayVerificationRegistered": (
+                    verified_reading is not None
+                ),
+                "sentenceCount": len(sentences),
+                "expectedSentenceCount": len(tokenizations) or 1,
+                "sentences": sentences
+            })
+
+        return {
+            "results": results,
+            "page": page,
+            "limit": limit,
+            "total": total[0]["count"] if total else 0
+        }
+
+    @app.post("/admin/recording-reviews/<batch_id>")
+    def review_recording_batch(batch_id):
+        """Approve or reject a complete human recording submission."""
+        reviewer_id = _require_recording_reviewer()
+
+        payload = request.get_json(silent=True)
+
+        if not isinstance(payload, dict):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        decision = payload.get("decision")
+        reason = payload.get("reason", "")
+
+        if decision not in ("approved", "rejected"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        if not isinstance(reason, str) or len(reason) > 2000:
+            abort(HTTPStatus.BAD_REQUEST)
+
+        query = {
+            "recType": "normal",
+            "userId": {"$exists": True, "$ne": None},
+            "source": {"$nin": ["audita", "qanta"]},
+            "$or": [
+                {"batchUUID": batch_id},
+                {"_id": batch_id}
+            ]
+        }
+
+        recordings = list(qtpm.audio.find(query))
+
+        from local_question_storage import linked_legacy_audio_ids
+
+        linked = set(linked_legacy_audio_ids())
+
+        if any(row["_id"] in linked for row in recordings):
+            return {
+                "error": "Use the migrated local recording review."
+            }, HTTPStatus.CONFLICT
+
+
+        if not recordings:
+            abort(HTTPStatus.NOT_FOUND)
+
+        qids = {doc.get("qb_id") for doc in recordings}
+        uids = {doc.get("userId") for doc in recordings}
+
+        if len(qids) != 1 or len(uids) != 1:
+            abort(HTTPStatus.CONFLICT)
+
+        statuses = {
+            doc.get("reviewStatus")
+            for doc in recordings
+        }
+
+        if len(statuses) != 1:
+            return {
+                "error": "Batch contains inconsistent review statuses"
+            }, HTTPStatus.CONFLICT
+
+        previous_status = next(iter(statuses))
+
+        if previous_status not in (
+            "pending", "approved", "rejected"
+        ):
+            return {
+                "error": "Invalid existing review status"
+            }, HTTPStatus.CONFLICT
+
+        if previous_status == decision:
+            return {
+                "error": "Batch already has this review status"
+            }, HTTPStatus.CONFLICT
+
+        is_reversal = previous_status in (
+            "approved", "rejected"
+        )
+
+        if is_reversal and not reason.strip():
+            return {
+                "error": "A reason is required to reverse a review decision"
+            }, HTTPStatus.BAD_REQUEST
+
+        revisions = [
+            doc.get("reviewRevision")
+            for doc in recordings
+        ]
+
+        if any(
+            revision is not None
+            and not isinstance(revision, str)
+            for revision in revisions
+        ):
+            abort(HTTPStatus.CONFLICT)
+
+        if len(set(revisions)) != 1:
+            return {
+                "error": "Batch contains inconsistent review revisions"
+            }, HTTPStatus.CONFLICT
+
+        current_revision = revisions[0]
+
+        if is_reversal or "expectedReviewStatus" in payload or "expectedReviewRevision" in payload:
+
+            if (
+                "expectedReviewStatus" not in payload
+                or "expectedReviewRevision" not in payload
+            ):
+                return {
+                    "error": "Refresh the review page before submitting a decision"
+                }, HTTPStatus.CONFLICT
+
+            if (
+                payload["expectedReviewStatus"] != previous_status
+                or payload["expectedReviewRevision"] != current_revision
+            ):
+                return {
+                    "error": "The review decision has changed. Refresh the page and try again."
+                }, HTTPStatus.CONFLICT
+
+        qid = recordings[0]["qb_id"]
+
+        if decision == "approved":
+
+            from jeopardy_question_bank import (
+                is_jeopardy_question_id
+            )
+
+            if is_jeopardy_question_id(qid):
+
+                from jeopardy_recording import (
+                    get_recording_question
+                )
+
+                question = get_recording_question(qid)
+
+                if question is None:
+                    return {
+                        "error": (
+                            "Jeopardy question is not authorized "
+                            "for recording contributions"
+                        )
+                    }, HTTPStatus.CONFLICT
+
+            else:
+
+                question = qtpm.rec_questions.find_one(
+                    {"qb_id": qid}
+                )
+
+                if question is None:
+                    question = qtpm.unrec_questions.find_one(
+                        {"qb_id": qid}
+                    )
+
+            if not question:
+                return {
+                    "error": "Reference question not found"
+                }, HTTPStatus.CONFLICT
+
+            expected = len(question.get("tokenizations") or []) or 1
+
+            indices = [
+                doc.get("tokenizationId", 0)
+                for doc in recordings
+            ]
+
+            if (
+                len(indices) != expected
+                or any(type(index) is not int for index in indices)
+                or set(indices) != set(range(expected))
+            ):
+                return {
+                    "error": "Recording batch is incomplete or invalid"
+                }, HTTPStatus.CONFLICT
+
+            if not all(
+                audio_exists(qtpm.fs, doc["_id"])
+                for doc in recordings
+            ):
+                return {
+                    "error": "One or more audio files are missing"
+                }, HTTPStatus.CONFLICT
+
+        audio_ids = [doc["_id"] for doc in recordings]
+        contributor_id = recordings[0]["userId"]
+
+        recording_credit = 0
+
+        credited_recordings = [
+            doc for doc in recordings
+            if doc.get("recordingCreditAwarded") is True
+        ]
+
+        existing_credit = sum(
+            doc.get("recordingScore", 0) or 0
+            for doc in recordings
+        )
+
+        if previous_status == "approved":
+
+            if (
+                len(credited_recordings) != 1
+                or existing_credit <= 0
+                or credited_recordings[0].get("recordingScore") != existing_credit
+                or not isinstance(
+                    credited_recordings[0].get("recordingCreditAwardedAt"),
+                    datetime
+                )
+            ):
+                return {
+                    "error": "Existing recording credit requires reconciliation"
+                }, HTTPStatus.CONFLICT
+
+        elif credited_recordings or existing_credit != 0:
+
+            return {
+                "error": "Unexpected existing recording credit"
+            }, HTTPStatus.CONFLICT
+
+        if decision == "approved":
+            recording_credit = qtpm.calculate_recording_points(
+                question.get("transcript", "")
+            )
+
+            if recording_credit <= 0:
+                return {
+                    "error": "Invalid reference transcript"
+                }, HTTPStatus.CONFLICT
+
+        # Commit the review decision and recording credit atomically.
+        import uuid
+
+        review_time = datetime.utcnow()
+        review_revision = uuid.uuid4().hex
+
+        revision_guards = [
+            {
+                "_id": doc["_id"],
+                "reviewRevision": (
+                    doc["reviewRevision"]
+                    if "reviewRevision" in doc
+                    else {"$exists": False}
+                )
+            }
+            for doc in recordings
+        ]
+
+        review_event = {
+            "reviewRevision": review_revision,
+            "previousStatus": previous_status,
+            "newStatus": decision,
+            "reviewedAt": review_time,
+            "reviewedBy": reviewer_id,
+            "reason": reason.strip(),
+            "creditChange": (
+                recording_credit if decision == "approved"
+                else -existing_credit
+            )
+        }
+
+        with qtpm.audio.database.client.start_session() as session:
+            with session.start_transaction():
+                result = qtpm.audio.update_many(
+                    {
+                        "_id": {"$in": audio_ids},
+                        "reviewStatus": previous_status,
+                        "$or": revision_guards
+                    },
+                    {
+                        "$set": {
+                            "reviewStatus": decision,
+                            "reviewedAt": review_time,
+                            "reviewRevision": review_revision,
+                            "reviewedBy": reviewer_id,
+                            "reviewReason": reason.strip()
+                        },
+                        "$push": {
+                            "reviewHistory": review_event
+                        }
+                    },
+                    session=session
+                )
+
+                if result.modified_count != len(audio_ids):
+                    abort(HTTPStatus.CONFLICT)
+
+                if previous_status == "approved" and decision == "rejected":
+
+                    ordered_audio_ids = [
+                        doc["_id"]
+                        for doc in sorted(
+                            recordings,
+                            key=lambda doc: doc.get("tokenizationId", 0)
+                        )
+                    ]
+
+                    submission_filter = {
+                        "contributorId": contributor_id,
+                        "batchId": str(batch_id),
+                        "audioIds": ordered_audio_ids
+                    }
+
+                    # Cancel verification and invalidate the worker lease.
+                    qtpm.database[
+                        "HumanReadingVerificationQueue"
+                    ].update_many(
+                        submission_filter,
+                        {
+                            "$set": {
+                                "status": "cancelled",
+                                "failureReason": "review_rejected",
+                                "gameplayEligible": False,
+                                "updatedAt": review_time,
+                                "cancelledAt": review_time
+                            },
+                            "$unset": {
+                                "leaseToken": "",
+                                "leaseExpiresAt": "",
+                                "nextAttemptAt": ""
+                            },
+                            "$push": {
+                                "reviewHistory": review_event
+                            }
+                        },
+                        session=session
+                    )
+
+                    # Disable only readings belonging to this submission.
+                    # Preserve independent administrative restrictions.
+                    qtpm.database[
+                        "VerifiedHumanReadings"
+                    ].update_many(
+                        submission_filter,
+                        {
+                            "$set": {
+                                "reviewRejected": True,
+                                "reviewStatus": "rejected",
+                                "gameplayEligible": False,
+                                "reviewRejectedAt": review_time
+                            },
+                            "$push": {
+                                "reviewEligibilityHistory": review_event
+                            }
+                        },
+                        session=session
+                    )
+
+                    credit_record = credited_recordings[0]
+
+                    qtpm.revoke_recording_credit(
+                        contributor_id,
+                        existing_credit,
+                        credit_record["recordingCreditAwardedAt"],
+                        session=session
+                    )
+
+                    qtpm.audio.update_many(
+                        {"_id": {"$in": audio_ids}},
+                        {
+                            "$set": {
+                                "recordingScore": 0,
+                                "recordingCreditAwarded": False,
+                                "recordingCreditRevokedAt": review_time
+                            }
+                        },
+                        session=session
+                    )
+
+                if decision == "approved":
+                    # Award credit once per submission, not per sentence.
+                    credit_record = min(
+                        recordings,
+                        key=lambda doc: doc.get("tokenizationId", 0)
+                    )
+
+                    score_result = qtpm.audio.update_one(
+                        {"_id": credit_record["_id"]},
+                        {
+                            "$set": {
+                                "recordingScore": recording_credit,
+                                "recordingCreditAwarded": True,
+                                "recordingCreditAwardedAt": datetime.utcnow()
+                            }
+                        },
+                        session=session
+                    )
+
+                    if score_result.matched_count != 1:
+                        abort(HTTPStatus.CONFLICT)
+
+                    qtpm.change_audio_leaderboard_entry(
+                        {"_id": contributor_id},
+                        recording_credit,
+                        session=session
+                    )
+
+                    # Queue independent gameplay verification.
+                    # This does not grant gameplay eligibility.
+                    import hashlib
+                    import json
+                    import unicodedata
+
+                    def verification_text_hash(value):
+                        if not isinstance(value, str):
+                            return None
+
+                        value = unicodedata.normalize(
+                            "NFKC", value
+                        )
+
+                        value = re.sub(
+                            r"<[^>]+>", " ", value
+                        )
+
+                        value = " ".join(
+                            re.findall(
+                                r"\w+", value.casefold()
+                            )
+                        )
+
+                        return hashlib.sha256(
+                            value.encode("utf-8")
+                        ).hexdigest()
+
+                    ordered_recordings = sorted(
+                        recordings,
+                        key=lambda doc: doc.get(
+                            "tokenizationId", 0
+                        )
+                    )
+
+                    ordered_audio_ids = [
+                        doc["_id"]
+                        for doc in ordered_recordings
+                    ]
+
+                    verification_job_id = hashlib.sha256(
+                        json.dumps(
+                            [
+                                str(qid),
+                                [
+                                    str(aid)
+                                    for aid in ordered_audio_ids
+                                ]
+                            ],
+                            separators=(",", ":")
+                        ).encode("utf-8")
+                    ).hexdigest()
+
+                    verification_queue = qtpm.database[
+                        "HumanReadingVerificationQueue"
+                    ]
+
+                    existing_job = verification_queue.find_one(
+                        {"_id": verification_job_id},
+                        session=session
+                    )
+
+                    if existing_job is not None:
+
+                        if (
+                            existing_job.get("contributorId")
+                                != contributor_id
+                            or existing_job.get("batchId")
+                                != str(batch_id)
+                            or existing_job.get("audioIds")
+                                != ordered_audio_ids
+                            or str(existing_job.get("questionId"))
+                                != str(qid)
+                            or existing_job.get("dataset")
+                                != question.get("dataset")
+                            or existing_job.get("schemaVersion") != 1
+                        ):
+                            abort(HTTPStatus.CONFLICT)
+
+                    independently_disabled = (
+                        any(
+                            doc.get("adminGameplayDisabled") is True
+                            for doc in recordings
+                        )
+                        or (
+                            existing_job is not None
+                            and existing_job.get(
+                                "adminGameplayDisabled"
+                            ) is True
+                        )
+                        or qtpm.database[
+                            "VerifiedHumanReadings"
+                        ].find_one(
+                            {
+                                "contributorId": contributor_id,
+                                "batchId": str(batch_id),
+                                "audioIds": ordered_audio_ids,
+                                "adminGameplayDisabled": True
+                            },
+                            {"_id": 1},
+                            session=session
+                        ) is not None
+                    )
+
+                    if independently_disabled:
+
+                        qtpm.audio.update_many(
+                            {"_id": {"$in": ordered_audio_ids}},
+                            {
+                                "$set": {
+                                    "adminGameplayDisabled": True
+                                }
+                            },
+                            session=session
+                        )
+
+                    if (
+                        previous_status == "rejected"
+                        and existing_job is not None
+                    ):
+
+                        reset_result = verification_queue.update_one(
+                            {
+                                "_id": verification_job_id,
+                                "contributorId": contributor_id,
+                                "batchId": str(batch_id),
+                                "audioIds": ordered_audio_ids
+                            },
+                            {
+                                "$set": {
+                                    "status": (
+                                        "admin_blocked"
+                                        if independently_disabled
+                                        else "pending"
+                                    ),
+                                    "adminGameplayDisabled":
+                                        independently_disabled,
+                                    "attempts": 0,
+                                    "updatedAt": review_time,
+                                    "requeuedAt": review_time,
+                                    "reviewRevision": review_revision,
+                                    "gameplayEligible": False,
+                                    "reuseConsentConfirmed": False,
+                                    "transcriptHash": verification_text_hash(
+                                        question.get("transcript")
+                                    ),
+                                    "answerHash": verification_text_hash(
+                                        question.get("answer")
+                                    ),
+                                    "expectedSegments": expected
+                                },
+                                "$unset": {
+                                    "leaseToken": "",
+                                    "leaseExpiresAt": "",
+                                    "nextAttemptAt": "",
+                                    "startedAt": "",
+                                    "completedAt": "",
+                                    "cancelledAt": "",
+                                    "failureReason": "",
+                                    "readingId": "",
+                                    "fullWER": "",
+                                    "segmentWERs": "",
+                                    "transcriptMatched": "",
+                                    "completeRecording": "",
+                                    "audioFingerprint": "",
+                                    "registrationStatus": ""
+                                },
+                                "$push": {
+                                    "reviewHistory": review_event
+                                }
+                            },
+                            session=session
+                        )
+
+                        if reset_result.matched_count != 1:
+                            abort(HTTPStatus.CONFLICT)
+
+                    verification_queue.update_one(
+                        {"_id": verification_job_id},
+                        {
+                            "$setOnInsert": {
+                                "schemaVersion": 1,
+                                "questionId": qid,
+                                "dataset": question.get("dataset"),
+                                "batchId": str(batch_id),
+                                "contributorId": contributor_id,
+                                "audioIds": ordered_audio_ids,
+
+                                "transcriptHash": verification_text_hash(
+                                    question.get("transcript")
+                                ),
+
+                                "answerHash": verification_text_hash(
+                                    question.get("answer")
+                                ),
+
+                                "expectedSegments": expected,
+
+                                "status": (
+                                    "admin_blocked"
+                                    if independently_disabled
+                                    else "pending"
+                                ),
+                                "adminGameplayDisabled":
+                                    independently_disabled,
+                                "attempts": 0,
+                                "createdAt": datetime.utcnow(),
+                                "updatedAt": datetime.utcnow(),
+
+                                "model": "faster-whisper-large-v3",
+
+                                "gameplayEligible": False,
+                                "reuseConsentConfirmed": False
+                            }
+                        },
+                        upsert=True,
+                        session=session
+                    )
+
+        return {
+            "batchId": batch_id,
+            "reviewStatus": decision,
+            "updatedRecordings": len(audio_ids),
+            "recordingPointsAwarded": recording_credit,
+            "recordingPointsRevoked": (
+                existing_credit if decision == "rejected" else 0
+            ),
+            "previousReviewStatus": previous_status
+        }
+
+    @app.get("/audio/<audio_id>")
+    def get_audio_endpoint(audio_id):
+        _require_recording_reviewer()
+
         return get_audio(audio_id)
+
+
+    # Private, two-stage gameplay answer annotation.
+    from pathlib import Path as AnnotationPath
+    from flask import jsonify, send_file as annotation_send_file
+    import json as annotation_json
+    import os as annotation_os
+    import tempfile as annotation_tempfile
+    import fcntl as annotation_fcntl
+    import re as annotation_re
+    from contextlib import contextmanager
+
+    annotation_root = (
+        AnnotationPath(__file__).resolve().parent.parent
+        / "runtime_storage/private_research/answer_recordings"
+    )
+
+    @contextmanager
+    def _annotation_lock():
+        fd = annotation_os.open(
+            annotation_root / ".storage.lock",
+            annotation_os.O_CREAT |
+            annotation_os.O_RDWR |
+            annotation_os.O_NOFOLLOW,
+            0o600
+        )
+        try:
+            annotation_fcntl.flock(fd, annotation_fcntl.LOCK_EX)
+            yield
+        finally:
+            annotation_os.close(fd)
+
+    def _annotation_paths(recording_id):
+        if not annotation_re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", recording_id
+        ):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        return (
+            annotation_root / "audio" / (recording_id + ".wav"),
+            annotation_root / "metadata" / (recording_id + ".json"),
+            annotation_root / "annotations" / (recording_id + ".json")
+        )
+
+    def _annotation_read(path):
+        return annotation_json.loads(path.read_text())
+
+    def _annotation_write(path, data):
+        fd, temporary = annotation_tempfile.mkstemp(
+            dir=path.parent, prefix=".annotation_"
+        )
+        try:
+            with annotation_os.fdopen(fd, "w") as handle:
+                annotation_json.dump(data, handle, ensure_ascii=False)
+                handle.flush()
+                annotation_os.fsync(handle.fileno())
+            annotation_os.replace(temporary, path)
+        finally:
+            if annotation_os.path.exists(temporary):
+                annotation_os.unlink(temporary)
+
+    def _annotation_response(data):
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def _annotation_recording(recording_id):
+        audio, metadata, annotation = _annotation_paths(recording_id)
+
+        if not audio.is_file() or not metadata.is_file():
+            abort(HTTPStatus.NOT_FOUND)
+
+        return audio, metadata, annotation
+
+    def _annotation_text(value):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            return " ".join(
+                _annotation_text(part) for part in value
+            ).strip()
+        if isinstance(value, dict):
+            return _annotation_text(value.get("text"))
+        return ""
+
+    def _annotation_reference(metadata):
+        qid = metadata.get("qid")
+
+        projection = {
+            "transcript": 1,
+            "question": 1,
+            "canonicalQuestion": 1,
+            "answer": 1
+        }
+
+        question = qtpm.rec_questions.find_one(
+            {"qb_id": qid}, projection
+        )
+
+        if not question:
+            question = qtpm.unrec_questions.find_one(
+                {"qb_id": qid}, projection
+            )
+
+        question = question or {}
+
+        return (
+            _annotation_text(
+                question.get("canonicalQuestion")
+                or question.get("transcript")
+                or question.get("question")
+            ),
+            _annotation_text(question.get("answer"))
+        )
+
+    def _annotation_stage_two(recording_id, annotation):
+        return {
+            "id": recording_id,
+            "stage": 2,
+            "transcript": annotation["transcript"],
+            "question": annotation["question"],
+            "expectedAnswer": annotation["expectedAnswer"]
+        }
+
+    @app.route("/admin/answer-annotations/next", methods=["GET"])
+    def next_answer_annotation():
+        reviewer = _require_recording_reviewer()
+        pending = None
+
+        with _annotation_lock():
+            for audio in sorted(
+                (annotation_root / "audio").glob("*.wav")
+            ):
+                recording_id = audio.stem
+                _, metadata, annotation = _annotation_paths(
+                    recording_id
+                )
+
+                if not metadata.is_file() or audio.stat().st_size <= 44:
+                    continue
+
+                if annotation.is_file():
+                    saved = _annotation_read(annotation)
+
+                    if (
+                        saved.get("reviewerId") == reviewer
+                        and saved.get("stage") == 2
+                    ):
+                        return _annotation_response({
+                            "item": _annotation_stage_two(
+                                recording_id, saved
+                            )
+                        })
+                elif pending is None:
+                    pending = recording_id
+
+            return _annotation_response({
+                "item": (
+                    {"id": pending, "stage": 1}
+                    if pending else None
+                )
+            })
+
+    @app.route(
+        "/admin/answer-annotations/<recording_id>/audio",
+        methods=["GET"]
+    )
+    def listen_answer_annotation(recording_id):
+        _require_recording_reviewer()
+        audio, _, _ = _annotation_recording(recording_id)
+
+        response = annotation_send_file(
+            audio, mimetype="audio/wav"
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.route(
+        "/admin/answer-annotations/<recording_id>/transcript",
+        methods=["POST"]
+    )
+    def submit_answer_transcript(recording_id):
+        reviewer = _require_recording_reviewer()
+        data = request.get_json(silent=True) or {}
+        transcript = data.get("transcript")
+
+        if (
+            not isinstance(transcript, str)
+            or not transcript.strip()
+            or len(transcript) > 10000
+        ):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        with _annotation_lock():
+            _, metadata, annotation = _annotation_recording(
+                recording_id
+            )
+
+            if annotation.exists():
+                abort(HTTPStatus.CONFLICT)
+
+            question, expected = _annotation_reference(
+                _annotation_read(metadata)
+            )
+
+            saved = {
+                "recordingId": recording_id,
+                "reviewerId": reviewer,
+                "stage": 2,
+                "transcript": transcript.strip(),
+                "question": question or "[Question unavailable]",
+                "expectedAnswer": expected or "[Reference unavailable]",
+                "referenceAvailable": bool(question and expected)
+            }
+
+            _annotation_write(annotation, saved)
+
+            return _annotation_response({
+                "item": _annotation_stage_two(recording_id, saved)
+            })
+
+    @app.route(
+        "/admin/answer-annotations/<recording_id>/judgment",
+        methods=["POST"]
+    )
+    def submit_answer_judgment(recording_id):
+        reviewer = _require_recording_reviewer()
+        data = request.get_json(silent=True) or {}
+        judgment = data.get("judgment")
+
+        if judgment not in ("correct", "incorrect", "uncertain"):
+            abort(HTTPStatus.BAD_REQUEST)
+
+        with _annotation_lock():
+            _, _, annotation = _annotation_recording(recording_id)
+
+            if not annotation.exists():
+                abort(HTTPStatus.CONFLICT)
+
+            saved = _annotation_read(annotation)
+
+            if saved.get("reviewerId") != reviewer:
+                abort(HTTPStatus.FORBIDDEN)
+
+            if saved.get("stage") != 2:
+                abort(HTTPStatus.CONFLICT)
+
+            if (
+                not saved.get("referenceAvailable")
+                and judgment != "uncertain"
+            ):
+                return _annotation_response({
+                    "error": "Reference unavailable. Select Unable to determine."
+                }), HTTPStatus.BAD_REQUEST
+
+            saved["judgment"] = judgment
+            saved["stage"] = 3
+
+            _annotation_write(annotation, saved)
+
+        return _annotation_response({"saved": True})
+
+
+    @app.route("/game_answer_capture/authorize", methods=["GET"])
+    def authorize_game_answer_capture():
+        """Authorize research answer capture for the authenticated player."""
+        decoded = _verify_id_token()
+        user_id = decoded["uid"]
+
+        _block_users(user_id)
+
+        response = jsonify({
+            "authorized": True,
+            "uid": user_id,
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.route("/game_answer_audio", methods=["POST"])
     def game_answer_audio():
@@ -1008,6 +4127,16 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         if transcript:
             metadata["transcript"] = transcript
 
+        # Preserve recognition output separately from the submitted answer.
+        raw_asr = request.form.get("rawASRTranscript")
+        asr_source = request.form.get("asrSource")
+
+        if raw_asr is not None and asr_source in (
+            "web_speech", "local_whisper"
+        ):
+            metadata["rawASRTranscript"] = raw_asr[:10000]
+            metadata["asrSource"] = asr_source
+
         expected_answer = request.form.get("expectedAnswer")
         if expected_answer:
             metadata["expectedAnswer"] = expected_answer
@@ -1015,6 +4144,50 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         correct = request.form.get("correct")
         if correct is not None:
             metadata["correct"] = str(correct).lower() == "true"
+
+        # How far the ASR transcript is from the expected answer (WER/CER, closest alternate).
+        # Stored with the recording so ASR error on spoken answers can be analysed later; see
+        # asr_error.py for what the numbers do and don't mean.
+        if metadata.get("qb_id") is not None:
+            try:
+                question = _find_gameplay_question(
+                    metadata["qb_id"]
+                )
+
+                if question:
+                    for field in (
+                        "category",
+                        "sourceSubcategory",
+                        "sourceDataset",
+                    ):
+                        if question.get(field):
+                            metadata[field] = question[field]
+
+                    if question.get("dataset") == "qbasr":
+
+                        metadata["dataset"] = "qbasr"
+                        metadata["sourceDataset"] = "QBASR"
+                        metadata["sourceQuestionIndex"] = (
+                            question["sourceQuestionIndex"]
+                        )
+
+                    expected = question.get("answer")
+                    if expected:
+
+                        if question.get("dataset") == "qbasr":
+                            metadata["expectedAnswer"] = expected
+                        else:
+                            metadata.setdefault("expectedAnswer", expected)
+
+                        if transcript:
+                            metadata["asrError"] = asr_error.answer_asr_error(
+                                transcript, expected,
+                                bert_matcher.alternates(expected))
+            except Exception:
+                app.logger.exception(
+                    f"Could not retrieve question metadata or score ASR error "
+                    f"for qb_id {metadata['qb_id']}"
+                )
 
         wav_bytes = recording.read()
         if not wav_bytes:
@@ -1044,8 +4217,37 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
 
         audio_doc = qtpm.audio.find_one({"_id": audio_id})
         profile = qtpm.users.find_one({"_id": user_id})
-        if profile["permLevel"] != "admin":
-            abort(HTTPStatus.UNAUTHORIZED)
+
+        if not profile or profile.get("permLevel") != "admin":
+            abort(HTTPStatus.FORBIDDEN)
+
+        if audio_doc is None:
+            abort(HTTPStatus.NOT_FOUND)
+
+        # Manual-review submissions must not be deleted through
+        # the legacy endpoint, which is not batch-credit aware.
+        review_statuses = ["pending", "approved", "rejected"]
+
+        if audio_doc.get("reviewStatus") in review_statuses:
+            return {
+                "error": "This recording is managed by manual review."
+            }, HTTPStatus.CONFLICT
+
+        batch_id = audio_doc.get("batchUUID")
+
+        if batch_id and _query_flag("batch"):
+            managed_recording = qtpm.audio.find_one(
+                {
+                    "batchUUID": batch_id,
+                    "reviewStatus": {"$in": review_statuses}
+                },
+                {"_id": 1}
+            )
+
+            if managed_recording:
+                return {
+                    "error": "This batch contains manually reviewed recordings."
+                }, HTTPStatus.CONFLICT
         # Delete the other audio segments in the batch if the "batch" flag is set and the audio document contains a
         # batchUUID.
         if _query_flag("batch") and "batchUUID" in audio_doc:
@@ -1073,8 +4275,15 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                     log_msg=True
                 )
 
-        # Decrease the total recording score of a user who deleted an audio file
-        qtpm.change_audio_leaderboard_entry({"_id": audio_doc["userId"]}, -audio_doc["recordingScore"])
+        # Only recordings with awarded contribution credit
+        # should affect the recording leaderboard.
+        recording_score = audio_doc.get("recordingScore", 0) or 0
+
+        if recording_score:
+            qtpm.change_audio_leaderboard_entry(
+                {"_id": audio_doc["userId"]},
+                -recording_score
+            )
 
         return "", HTTPStatus.OK
 
@@ -1085,7 +4294,18 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         :param audio_doc: The contents of the audio document.
         :return:
         """
-        qtpm.delete_file_blob("/".join([audio_doc["recType"], audio_doc["_id"]]))
+        deleted = delete_audio_blob(
+            qtpm.fs,
+            audio_doc["_id"]
+        )
+
+        if not deleted:
+            qtpm.delete_file_blob(
+                "/".join([
+                    audio_doc["recType"],
+                    audio_doc["_id"]
+                ])
+            )
         qtpm.users.update_one({"_id": audio_doc["userId"]}, {"$pull": {"recordedAudios": {"id": audio_doc["_id"]}}})
         qtpm.rec_questions.update_many({"qb_id": audio_doc["qb_id"]}, {"$pull": {"recordings": {"id": audio_doc["_id"]}}})
         qtpm.audio.delete_one({"_id": audio_doc["_id"]})
@@ -1758,6 +4978,307 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         response.headers["Content-Type"] = "application/octet-stream"
         return response
 
+
+    @app.route("/leaderboard/unified", methods=["GET"])
+    def get_unified_leaderboard():
+        """Return recording, gameplay, or combined rankings."""
+
+        auth_result = _verify_id_token()
+
+        if not isinstance(auth_result, dict):
+            return {"error": "Authentication required"}, 401
+
+        authenticated_uid = auth_result.get("uid")
+
+        if not authenticated_uid:
+            return {"error": "Authentication required"}, 401
+
+        authenticated_profile = qtpm.users.find_one(
+            {"_id": authenticated_uid},
+            {"permLevel": 1, "consented": 1}
+        )
+
+        if authenticated_profile is None:
+            return {"error": "Profile not found"}, 403
+
+        if (
+            authenticated_profile.get("permLevel") == "banned"
+            or not authenticated_profile.get("consented")
+        ):
+            return {"error": "Access forbidden"}, 403
+
+        from datetime import datetime as LeaderboardDate
+        from collections import defaultdict
+        from math import isfinite
+
+        category = request.args.get("category", "recording")
+        period = request.args.get("period", "monthly")
+
+        if category not in {"recording", "gameplay", "overall"}:
+            return {"error": "Invalid leaderboard category"}, 400
+
+        if period not in {"monthly", "alltime"}:
+            return {"error": "Invalid leaderboard period"}, 400
+
+        try:
+            size = int(request.args.get("size", 10))
+        except (ValueError, TypeError):
+            return {"error": "Invalid leaderboard size"}, 400
+
+        if not 1 <= size <= app.config["MAX_LEADERBOARD_SIZE"]:
+            return {"error": "Invalid leaderboard size"}, 400
+
+        now = LeaderboardDate.now()
+
+        months = [
+            "Jan", "Feb", "Mar", "Apr",
+            "May", "Jun", "Jul", "Aug",
+            "Sep", "Oct", "Nov", "Dec"
+        ]
+
+        year_arg = request.args.get("year")
+        month_arg = request.args.get("month")
+
+        if period == "alltime" and (
+            year_arg is not None or month_arg is not None
+        ):
+            return {"error": "All-time does not accept a month"}, 400
+
+        if (year_arg is None) != (month_arg is None):
+            return {"error": "Provide both year and month"}, 400
+
+        try:
+            selected_year = (
+                int(year_arg) if year_arg is not None else now.year
+            )
+        except (ValueError, TypeError):
+            return {"error": "Invalid year"}, 400
+
+        selected_month = month_arg or months[now.month - 1]
+
+        if selected_month not in months:
+            return {"error": "Invalid month"}, 400
+
+        selected_period = (
+            selected_year,
+            months.index(selected_month) + 1
+        )
+
+        current_period = (now.year, now.month)
+
+        if selected_year < 1 or selected_period > current_period:
+            return {"error": "Invalid leaderboard date"}, 400
+
+        from pymongo.read_concern import ReadConcern
+
+        with qtpm.mongodb_client.start_session() as read_session:
+            with read_session.start_transaction(
+                read_concern=ReadConcern("snapshot")
+            ):
+                # Include only existing participant accounts.
+                users = {
+                    str(doc["_id"]): doc.get("username", "")
+                    for doc in qtpm.users.find(
+                        {
+                            "permLevel": {"$ne": "banned"},
+                            "consented": True
+                        },
+                        {"_id": 1, "username": 1},
+                        session=read_session
+                    )
+                }
+
+                totals = defaultdict(
+                    lambda: {"recording": 0, "gameplay": 0}
+                )
+
+                def valid_score(value):
+                    if (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and isfinite(value)
+                    ):
+                        return value
+                    return 0
+
+                def add_score(uid, kind, value):
+                    uid = str(uid)
+
+                    if uid in users:
+                        totals[uid][kind] += valid_score(value)
+
+                # Read scores that have not yet been archived.
+                # Check timestamps to avoid presenting stale scores
+                # as belonging to the current month.
+                score_fields = [
+                    ("recording", "audioScore", "lastAudioUpdate"),
+                    ("gameplay", "gameScore", "lastGameUpdate")
+                ]
+
+                for entry in qtpm.leaderboard.find(
+                    {},
+                    {
+                        "_id": 1,
+                        "audioScore": 1,
+                        "gameScore": 1,
+                        "lastAudioUpdate": 1,
+                        "lastGameUpdate": 1
+                    },
+                    session=read_session
+                ):
+                    for kind, score_field, date_field in score_fields:
+                        score = valid_score(entry.get(score_field, 0))
+
+                        if score == 0:
+                            continue
+
+                        if period == "alltime":
+                            add_score(entry["_id"], kind, score)
+                            continue
+
+                        timestamp = entry.get(date_field)
+
+                        try:
+                            date = (
+                                timestamp
+                                if isinstance(timestamp, LeaderboardDate)
+                                else LeaderboardDate.fromisoformat(timestamp)
+                            )
+                        except (TypeError, ValueError):
+                            continue
+
+                        if (date.year, date.month) == selected_period:
+                            add_score(entry["_id"], kind, score)
+
+                # Include archived scores.
+                archive_query = {
+                    "type": {"$in": ["recording", "gameplay"]}
+                }
+
+                if period == "monthly":
+                    archive_query.update({
+                        "year": selected_year,
+                        "month": selected_month
+                    })
+
+                for archive in qtpm.leaderboard_archive.find(
+                    archive_query,
+                    {"type": 1, "leaderboard": 1},
+                    session=read_session
+                ):
+                    kind = archive["type"]
+
+                    for entry in archive.get("leaderboard", []):
+                        uid = entry.get("userId")
+
+                        if uid is not None:
+                            add_score(uid, kind, entry.get("score", 0))
+
+                # Supplement legacy scores with local recording credits.
+                from local_recording_credit import local_credit_events
+
+                for uid, points, awarded_at in local_credit_events(
+                    qtpm.database,
+                    qtpm.calculate_recording_points,
+                    session=read_session
+                ):
+                    if period == "alltime" or (
+                        awarded_at is not None
+                        and (
+                            awarded_at.year, awarded_at.month
+                        ) == selected_period
+                    ):
+                        add_score(uid, "recording", points)
+
+                from local_recording_metrics import (
+                    local_recording_metrics, empty_metrics
+                )
+
+                recording_metrics = local_recording_metrics(
+                    qtpm.database,
+                    period=period,
+                    selected_period=selected_period,
+                    session=read_session,
+                    eligible_voters=users
+                )
+
+        rows = []
+
+        for uid, username in users.items():
+            recording = totals[uid]["recording"]
+            gameplay = totals[uid]["gameplay"]
+            overall = recording + gameplay
+
+            scores = {
+                "recording": recording,
+                "gameplay": gameplay,
+                "overall": overall
+            }
+
+            rows.append({
+                "userId": uid,
+                "username": username,
+                "recordingScore": recording,
+                "gameplayScore": gameplay,
+                "overallScore": overall,
+                "score": scores[category],
+                "rank": None,
+                **recording_metrics.get(uid, empty_metrics())
+            })
+
+        # Rank positive scores, consistent with the existing
+        # leaderboard. Equal scores receive equal ranks.
+        rows.sort(
+            key=lambda row: (
+                -row["score"],
+                row["username"].casefold(),
+                row["userId"]
+            )
+        )
+
+        previous_score = None
+        previous_rank = None
+
+        for index, row in enumerate(rows, start=1):
+            if row["score"] <= 0:
+                continue
+
+            if row["score"] != previous_score:
+                previous_rank = index
+
+            row["rank"] = previous_rank
+            previous_score = row["score"]
+
+        ranked = [
+            row for row in rows
+            if row["rank"] is not None
+        ]
+
+        # Return the authenticated participant's own rank,
+        # even if they are not among the displayed top users.
+        own_result = None
+
+        uid = str(authenticated_uid)
+
+        own_result = next(
+            (row for row in rows if row["userId"] == uid),
+            None
+        )
+
+        return {
+            "category": category,
+            "period": period,
+            "year": selected_year if period == "monthly" else None,
+            "month": selected_month if period == "monthly" else None,
+            "results": ranked[:size],
+            "ownResult": own_result,
+            "totalRanked": len(ranked),
+            "historicalCoverage": (
+                "available-recorded-history"
+                if period == "alltime" else None
+            )
+        }
+
     @app.route("/leaderboard", methods=["GET"])
     def get_leaderboard():
         """
@@ -1845,8 +5366,22 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
             if doc["year"] not in results:
                 results[doc["year"]] = set()
             results[doc["year"]].add(doc["month"])
+        from local_recording_credit import local_credit_events
+
+        month_names = list(month_order)
+
+        for _, _, awarded_at in local_credit_events(
+            qtpm.database,
+            qtpm.calculate_recording_points
+        ):
+            if awarded_at is not None:
+                results.setdefault(
+                    awarded_at.year, set()
+                ).add(month_names[awarded_at.month - 1])
+
         final_results = []
-        for year, months in results.items():
+        for year in sorted(results, reverse=True):
+            months = results[year]
             sorted_months = sorted(list(months), key=lambda e: month_order[e], reverse=True)
             final_results.append([year, sorted_months])
         return {"summary": final_results}
@@ -2126,6 +5661,55 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 True
             )
 
+    @app.get("/recording/progress")
+    def recording_progress():
+        """Return the authenticated participant's recording requirement."""
+
+        if not request.headers.get("Authorization"):
+            abort(HTTPStatus.UNAUTHORIZED)
+
+        identity = _verify_id_token()
+        uid = identity.get("uid")
+
+        if not isinstance(uid, str) or not uid:
+            abort(HTTPStatus.UNAUTHORIZED)
+
+        profile = qtpm.database["Users"].find_one(
+            {"_id": uid},
+            {"consented": 1, "permLevel": 1}
+        )
+
+        if (
+            not profile
+            or profile.get("consented") is not True
+            or profile.get("permLevel") == "banned"
+        ):
+            abort(HTTPStatus.FORBIDDEN)
+
+        from local_recording_progress import (
+            get_recording_progress
+        )
+
+        try:
+            result = get_recording_progress(uid)
+
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            app.logger.warning(
+                "Recording progress unavailable: %s",
+                type(exc).__name__
+            )
+
+            return {
+                "error": "Recording progress temporarily unavailable."
+            }, HTTPStatus.SERVICE_UNAVAILABLE, {
+                "Cache-Control": "no-store"
+            }
+
+        return result, HTTPStatus.OK, {
+            "Cache-Control": "no-store"
+        }
+
+
     @app.route("/profile/recordings", methods=["GET"])
     def own_recording_history():
         """Retrieve the calling user's own recording history (self-read questions and in-game answers),
@@ -2289,26 +5873,607 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
 
         return {"results": history[start:end]}
 
-    def _human_recorded_qb_ids() -> list:
-        """qb_ids of questions a person has recorded and whose audio we can actually serve.
 
-        Human readings come from the Record page and are stored in GridFS (AudioBlobs) under their
-        Audio doc's _id. Older recordings point at the dead Firebase bucket, so a doc only counts
-        when its blob is in GridFS. Both str and int forms are returned because qb_id was stored
-        inconsistently across imports.
-        """
-        rec_ids = [d["_id"] for d in qtpm.audio.find(
-            {"recType": "normal", "userId": {"$exists": True, "$ne": None}}, {"_id": 1})]
-        if not rec_ids:
+    def _eligible_external_readings():
+        """Return consistent, authorized external readings by question."""
+
+        from external_human_readings import (
+            eligibility_query,
+            validate_audio
+        )
+
+        results = {}
+        conflicts = set()
+
+        for reading in qtpm.database[
+            "ExternalHumanReadings"
+        ].find(eligibility_query()):
+
+            if not validate_audio(reading):
+                continue
+
+            qid = reading["questionId"]
+
+            if qid in conflicts:
+                continue
+
+            reading.pop("audioBytes", None)
+
+            existing = results.get(qid, [])
+
+            if existing and any(
+                previous["transcriptHash"]
+                != reading["transcriptHash"]
+                or previous["answerHash"]
+                != reading["answerHash"]
+                or previous["category"]
+                != reading["category"]
+                for previous in existing
+            ):
+                conflicts.add(qid)
+                results.pop(qid, None)
+                continue
+
+            results.setdefault(qid, []).append(reading)
+
+        return results
+
+
+    def _verified_human_readings(dataset=None):
+        """Return currently eligible, approved human readings."""
+
+        import hashlib
+        import unicodedata
+
+        def text_hash(value):
+            if not isinstance(value, str):
+                return None
+
+            value = unicodedata.normalize("NFKC", value)
+            value = re.sub(r"<[^>]+>", " ", value)
+            value = " ".join(
+                re.findall(r"\w+", value.casefold())
+            )
+
+            return hashlib.sha256(
+                value.encode("utf-8")
+            ).hexdigest()
+
+        query = {
+            "schemaVersion": 1,
+            "gameplayEligible": True,
+            "adminGameplayDisabled": {"$ne": True},
+            "reuseConsentConfirmed": True,
+            "reviewStatus": "approved",
+            "verification.transcriptMatched": True,
+            "verification.completeRecording": True,
+        }
+
+        if dataset is not None:
+            query["dataset"] = dataset
+
+
+        from local_question_storage import linked_legacy_audio_ids
+
+        linked = set(linked_legacy_audio_ids())
+
+        results = {}
+
+        for reading in qtpm.database[
+            "VerifiedHumanReadings"
+        ].find(query):
+
+            if reading.get("adminGameplayDisabled", False) is not False:
+                continue
+
+            qid = reading.get("questionId")
+            contributor = reading.get("contributorId")
+            audio_ids = reading.get("audioIds")
+
+            if isinstance(audio_ids, list) and any(
+                aid in linked for aid in audio_ids
+            ):
+                continue
+
+            hashes = reading.get("audioHashes")
+
+            if qid is None or contributor is None:
+                continue
+
+            if (
+                not isinstance(audio_ids, list)
+                or not audio_ids
+                or not all(isinstance(a, str) for a in audio_ids)
+                or len(audio_ids) != len(set(audio_ids))
+                or not isinstance(hashes, list)
+                or len(hashes) != len(audio_ids)
+                or not all(
+                    isinstance(h, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", h)
+                    for h in hashes
+                )
+            ):
+                continue
+
+            profile = qtpm.users.find_one(
+                {"_id": contributor},
+                {"consented": 1, "permLevel": 1}
+            )
+
+            if (
+                not profile
+                or profile.get("consented") is not True
+                or profile.get("permLevel") == "banned"
+            ):
+                continue
+
+            from jeopardy_question_bank import (
+                is_jeopardy_question_id
+            )
+
+            if reading.get("dataset") == "jeopardy":
+
+                from jeopardy_recording import (
+                    get_recording_question
+                )
+
+                if not is_jeopardy_question_id(qid):
+                    continue
+
+                question = get_recording_question(qid)
+
+                if question is None:
+                    continue
+
+                # Jeopardy recordings contain one complete clue.
+                if len(audio_ids) != 1:
+                    continue
+
+                if str(reading.get("historicalQuestionId")) != str(qid):
+                    continue
+
+            else:
+
+                # Never use MongoDB as a fallback for reserved
+                # Jeopardy question IDs.
+                if is_jeopardy_question_id(qid):
+                    continue
+
+                question = qtpm.rec_questions.find_one({
+                    "qb_id": qid,
+                    "dataset": reading.get("dataset")
+                })
+
+            if not question:
+                continue
+
+            if (
+                text_hash(question.get("transcript"))
+                != reading.get("transcriptHash")
+                or text_hash(question.get("answer"))
+                != reading.get("answerHash")
+            ):
+                continue
+
+            recordings = list(qtpm.audio.find({
+                "_id": {"$in": audio_ids},
+                "recType": "normal",
+                "userId": contributor,
+                "reviewStatus": "approved",
+                "source": {"$nin": ["audita", "qanta"]},
+                "adminGameplayDisabled": {"$ne": True},
+            }))
+
+            if len(recordings) != len(audio_ids):
+                continue
+
+            by_id = {d["_id"]: d for d in recordings}
+            ordered = [by_id[aid] for aid in audio_ids]
+
+            if any(
+                type(d.get("tokenizationId")) is not int
+                or d["tokenizationId"] != index
+                or str(d.get("qb_id")) != str(
+                    reading.get("historicalQuestionId")
+                )
+                or str(d.get("batchUUID") or d["_id"])
+                    != str(reading.get("batchId"))
+                for index, d in enumerate(ordered)
+            ):
+                continue
+
+            if not all(
+                audio_exists(qtpm.fs, aid)
+                for aid in audio_ids
+            ):
+                continue
+
+            results.setdefault(qid, []).append(reading)
+
+
+        from local_question_storage import (
+            list_batches, eligible_batch, prefetch_local_eligibility
+        )
+
+        batches = [
+            batch for batch in list_batches("approved")
+            if dataset is None or batch.get("dataset") == dataset
+        ]
+
+        snapshot = (
+            prefetch_local_eligibility(qtpm.database, batches)
+            if batches else None
+        )
+
+        for batch in batches:
+            row = eligible_batch(
+                qtpm.database,
+                batch["batchId"],
+                snapshot=snapshot
+            )
+
+            if row is None:
+                continue
+
+            results.setdefault(
+                int(row["questionId"]), []
+            ).append({
+                "_id": "local:" + row["batchId"],
+                "dataset": row["dataset"]
+            })
+
+
+        if dataset in (None, "audita"):
+            from audita_narration_groups import expand_audita_readings
+            results = expand_audita_readings(qtpm.database, results)
+
+        return results
+
+
+    def _human_recorded_qb_ids() -> list:
+        """Only questions with verified, eligible narration."""
+
+        return list(_verified_human_readings())
+
+
+
+    # JEOPARDY_PRESENTATION_OVERRIDE_V1
+
+    def _jeopardy_audio_presentation_compatible(question):
+
+        from jeopardy_gameplay import (
+            audio_presentation_compatible
+        )
+
+        return audio_presentation_compatible(question)
+
+
+    def _eligible_jeopardy_human_questions(category="any"):
+        """Return authorized canonical clues with usable human audio."""
+
+        import jeopardy_question_bank as bank
+        import jeopardy_gameplay as gameplay
+        import jeopardy_human_readings as readings
+
+        if not gameplay.gameplay_enabled():
             return []
-        served = set(d["_id"] for d in qtpm.database["AudioBlobs.files"].find(
-            {"_id": {"$in": rec_ids}}, {"_id": 1}))
-        qb_ids = set()
-        for d in qtpm.audio.find({"_id": {"$in": list(served)}}, {"qb_id": 1}):
-            if d.get("qb_id") is not None:
-                qb_ids.add(d["qb_id"])
-                qb_ids.add(str(d["qb_id"]))
-        return list(qb_ids)
+
+        recording_policy = readings.load_policy()
+
+        if recording_policy.get("enabled") is not True:
+            recording_policy = {"approvedRecordings": {}}
+
+        normalized_category = bank.normalize_category(category)
+
+        results = {}
+
+        for reading_id, approval in (
+            recording_policy["approvedRecordings"].items()
+        ):
+
+            if approval.get("adminGameplayDisabled", False):
+                continue
+
+            if not all(
+                approval.get(field) is True
+                for field in readings.REQUIRED_REVIEW_FLAGS
+            ):
+                continue
+
+            qid = approval["questionId"]
+
+            question = gameplay.get_gameplay_question(
+                qid,
+                reader_mode="human"
+            )
+
+            if not _jeopardy_audio_presentation_compatible(question):
+                continue
+
+            if normalized_category is not None:
+
+                if question.get("topicSelectionEligible") is not True:
+                    continue
+
+                if question.get("broadCategory") != normalized_category:
+                    continue
+
+            reading = readings.get_authorized_reading(
+                qid,
+                reading_id
+            )
+
+            if reading is None:
+                continue
+
+            results.setdefault(
+                question["qb_id"], []
+            ).append({
+                "question": question,
+                "readingId": reading["_id"]
+            })
+
+        # Include independently verified participant recordings.
+        # Imported recordings retain their separate authorization path.
+        from jeopardy_recording import get_recording_question
+
+        participant_readings = _verified_human_readings("jeopardy")
+
+        for qid, verified_readings in participant_readings.items():
+
+            question = get_recording_question(qid)
+
+            if question is None:
+                continue
+
+            if not _jeopardy_audio_presentation_compatible(question):
+                continue
+
+            if normalized_category is not None:
+
+                if question.get("topicSelectionEligible") is not True:
+                    continue
+
+                if question.get("broadCategory") != normalized_category:
+                    continue
+
+            if not verified_readings:
+                continue
+
+            canonical_qid = question["qb_id"]
+
+            for reading in verified_readings:
+
+                results.setdefault(
+                    canonical_qid, []
+                ).append({
+                    "question": question,
+                    "readingId": reading["_id"]
+                })
+
+        return [
+            random.choice(options)
+            for options in results.values()
+            if options
+        ]
+
+
+    def _project_jeopardy_gameplay_question(
+        question,
+        reading_id=None
+    ):
+        """Expose only client-safe gameplay fields."""
+
+        result = {
+            "qb_id": question["qb_id"],
+            "dataset": "jeopardy",
+            "modality": "text",
+            "questionFormat": "single_clue",
+            "category": question["broadCategory"],
+            "broadCategory": question["broadCategory"],
+            "originalCategory": question["originalCategory"],
+            "categoryInstructions": question["categoryInstructions"],
+            "displayOriginalCategory": True,
+            "exactClueTextRequired": question["exactClueTextRequired"],
+            "transcript": question["transcript"],
+            "presentationOverrideApplied": (
+                question.get("presentationOverrideApplied") is True
+            ),
+            "supplementalSyntheticNarration": (
+                question.get("supplementalSyntheticNarration") is True
+            ),
+            "audio": []
+        }
+
+        if reading_id is not None:
+
+            result["humanReadingId"] = reading_id
+
+        return result
+
+
+    from threading import Lock, Thread
+    from time import monotonic
+
+    availability_lock = Lock()
+
+    availability_cache = {
+        "data": None,
+        "updated": 0,
+        "refreshing": False,
+        "dirty": False
+    }
+
+    def _count_recorded_categories(
+        dataset, readings, difficulty_counts=None
+    ):
+        from audita_narration_groups import original_audio_query
+
+        ids = [
+            qid for qid, rows in readings.items()
+            if any(r.get("dataset") == dataset for r in rows)
+        ]
+
+        counts = {"any": 0}
+
+        if not ids:
+            return counts
+
+        query = {
+            "dataset": dataset,
+            "qb_id": {"$in": ids},
+            "transcript": {
+                "$type": "string",
+                "$regex": r"\S"
+            },
+            "answer": {
+                "$type": "string",
+                "$regex": r"\S"
+            }
+        }
+
+        playable_ids = None
+
+        if dataset == "audita":
+            query["audioUrl"] = {
+                "$type": "string",
+                "$regex": r"\S"
+            }
+
+            audio_query = original_audio_query()
+            audio_query["qb_id"] = {"$in": ids}
+
+            playable_ids = {
+                row["qb_id"]
+                for row in qtpm.audio.find(
+                    audio_query, {"qb_id": 1}
+                )
+            }
+
+        seen = set()
+
+        for row in qtpm.rec_questions.find(
+            query, {"qb_id": 1, "category": 1, "difficultyNum": 1}
+        ):
+            qid = row["qb_id"]
+
+            if qid in seen:
+                continue
+
+            if (
+                playable_ids is not None
+                and qid not in playable_ids
+            ):
+                continue
+
+            seen.add(qid)
+            counts["any"] += 1
+
+            category = row.get("category")
+
+            if isinstance(category, str) and category != "any":
+                counts[category] = counts.get(category, 0) + 1
+
+            if difficulty_counts is not None:
+                value = row.get("difficultyNum")
+
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and value in (0, 1, 2)
+                ):
+                    tier = difficulty_counts[str(int(value))]
+                    tier["any"] += 1
+
+                    if isinstance(category, str) and category != "any":
+                        tier[category] = tier.get(category, 0) + 1
+
+        return counts
+
+
+    def _calculate_human_count():
+        audio = _count_recorded_categories(
+            "audita", _verified_human_readings("audita")
+        )
+
+        pyramidal_difficulties = {
+            str(level): {"any": 0}
+            for level in (0, 1, 2)
+        }
+
+        pyramidal = _count_recorded_categories(
+            "qanta",
+            _verified_human_readings("qanta"),
+            difficulty_counts=pyramidal_difficulties
+        )
+
+        for readings in _eligible_external_readings().values():
+            if not readings:
+                continue
+
+            pyramidal["any"] += 1
+            category = readings[0].get("category")
+
+            if isinstance(category, str) and category != "any":
+                pyramidal[category] = (
+                    pyramidal.get(category, 0) + 1
+                )
+
+        single_clue = {"any": 0}
+
+        for row in _eligible_jeopardy_human_questions():
+            question = row["question"]
+
+            single_clue["any"] += 1
+
+            if question.get("topicSelectionEligible") is True:
+                category = question.get("broadCategory")
+
+                if isinstance(category, str) and category != "any":
+                    single_clue[category] = (
+                        single_clue.get(category, 0) + 1
+                    )
+
+        text_count = (
+            pyramidal["any"] + single_clue["any"]
+        )
+
+        return {
+            "count": audio["any"] + text_count,
+            "audio": audio["any"],
+            "text": text_count,
+            "pyramidal": pyramidal["any"],
+            "single_clue": single_clue["any"],
+            "byDifficulty": {
+                "pyramidal": pyramidal_difficulties
+            },
+            "byCategory": {
+                "audio": audio,
+                "pyramidal": pyramidal,
+                "single_clue": single_clue
+            }
+        }
+
+
+    def _refresh_human_count():
+        try:
+            with app.app_context():
+                result = _calculate_human_count()
+
+            with availability_lock:
+                availability_cache["data"] = result
+                availability_cache["updated"] = monotonic()
+
+        except Exception as exc:
+            app.logger.warning(
+                "Human availability refresh failed: %s",
+                type(exc).__name__
+            )
+
+        finally:
+            with availability_lock:
+                availability_cache["refreshing"] = False
+
 
     @app.get("/question/human_count")
     def human_recorded_question_count():
@@ -2326,7 +6491,19 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         best evaluations possible without getting recordings from different users in the same question."""
         categories = request.args.getlist("category")
         difficulty_range_arg = request.args.get("difficultyRange")
-        batch_size = int(request.args.get("batchSize") or 1)
+        try:
+            batch_size = int(request.args.get("batchSize") or 1)
+        except ValueError:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid batch size")
+
+        mode = request.args.get("questionMode")
+
+        if mode:
+            return _pick_modality_questions(
+                mode, batch_size
+            )
+
         pipeline = [
             {'$group': {'_id': '$qb_id', 'category': {'$first': '$category'}}},
             {'$match': {'$expr': {'$not': {'$eq': ['$_id', None]}}}},
@@ -2375,6 +6552,659 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
             )
         return {"results": questions}
 
+
+
+    def _completed_recording_question_ids(user_id):
+        """Find complete question submissions by this participant."""
+
+        from jeopardy_question_bank import is_jeopardy_question_id
+
+        rows = qtpm.audio.find({
+            "userId": user_id,
+            "recType": "normal",
+            "reviewStatus": {
+                "$in": ["pending", "approved", "rejected"]
+            },
+            "source": {"$nin": ["audita", "qanta"]}
+        }, {
+            "qb_id": 1,
+            "batchUUID": 1,
+            "tokenizationId": 1
+        })
+
+        batches = {}
+
+        for row in rows:
+            try:
+                qid = int(row["qb_id"])
+            except (KeyError, ValueError, TypeError):
+                continue
+
+            batch = str(row.get("batchUUID") or row["_id"])
+            index = row.get("tokenizationId", 0)
+
+            batches.setdefault((qid, batch), []).append(index)
+
+        expected = {}
+        qids = {qid for qid, _ in batches}
+
+        for qid in qids:
+            if is_jeopardy_question_id(qid):
+                expected[qid] = 1
+
+        remaining = qids - set(expected)
+
+        if remaining:
+            lookup_ids = list(remaining) + [
+                str(qid) for qid in remaining
+            ]
+
+            for collection in (
+                qtpm.rec_questions,
+                qtpm.unrec_questions
+            ):
+                for question in collection.find(
+                    {"qb_id": {"$in": lookup_ids}},
+                    {"qb_id": 1, "tokenizations": 1}
+                ):
+                    spans = question.get("tokenizations")
+
+                    if isinstance(spans, list) and spans:
+                        expected.setdefault(
+                            int(question["qb_id"]), len(spans)
+                        )
+
+        completed = set()
+
+        for (qid, _), indices in batches.items():
+            count = expected.get(qid)
+
+            if (
+                count
+                and len(indices) == count
+                and all(
+                    isinstance(i, int) and not isinstance(i, bool)
+                    for i in indices
+                )
+                and set(indices) == set(range(count))
+            ):
+                completed.add(qid)
+
+        return completed
+
+
+    def _pick_modality_recording_questions(mode, difficulty, batch_size, user_id):
+        """Select recording candidates from AUDITA, QANTA and Jeopardy."""
+
+        import jeopardy_question_bank as jeopardy_bank
+        from jeopardy_recording import (
+            sample_recording_questions as sample_jeopardy
+        )
+
+        audio_categories = {
+            "any", "geo", "name", "person",
+            "element", "pop", "sound"
+        }
+
+        text_categories = {
+            "any", "Literature", "History", "Science",
+            "Fine Arts", "Mythology", "Social Science",
+            "Philosophy", "Trash", "Geography",
+            "Religion", "Current Events"
+        }
+
+        audio_category = request.args.get("audioCategory", "any")
+        text_category = request.args.get("textCategory", "any")
+        pool = request.args.get("pool")
+
+        recording_preference = request.args.get(
+            "recordingPreference", "recommended"
+        )
+
+        if recording_preference not in ("recommended", "all"):
+            abort(
+                HTTPStatus.BAD_REQUEST,
+                description="Invalid recording preference"
+            )
+
+        question_format = request.args.get(
+            "questionFormat", "pyramidal"
+        )
+
+        if question_format not in (
+            "any", "pyramidal", "single_clue"
+        ):
+            abort(
+                HTTPStatus.BAD_REQUEST,
+                description="Invalid question format"
+            )
+
+        if mode not in (
+            "audio_trivia", "text_trivia", "mixed_trivia"
+        ):
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid recording mode")
+
+        if audio_category not in audio_categories:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid audio category")
+
+        jeopardy_category_aliases = {
+            "Science": "Science & Technology",
+            "Mythology": "Mythology & Folklore",
+            "Trash": "Pop Culture & Entertainment"
+        }
+
+        qanta_category_aliases = {
+            value: key
+            for key, value in jeopardy_category_aliases.items()
+        }
+
+        qanta_category = qanta_category_aliases.get(
+            text_category, text_category
+        )
+
+        jeopardy_category = jeopardy_category_aliases.get(
+            text_category, text_category
+        )
+
+        qanta_category_valid = qanta_category in text_categories
+
+        try:
+            normalized_jeopardy_category = (
+                jeopardy_bank.normalize_category(jeopardy_category)
+            )
+            jeopardy_category_valid = (
+                jeopardy_category == "any"
+                or normalized_jeopardy_category is not None
+            )
+        except (ValueError, TypeError):
+            jeopardy_category_valid = False
+
+        if mode != "audio_trivia":
+            valid_category = (
+                (question_format != "single_clue"
+                 and qanta_category_valid)
+                or
+                (question_format != "pyramidal"
+                 and jeopardy_category_valid)
+            )
+
+            if not valid_category:
+                abort(
+                    HTTPStatus.BAD_REQUEST,
+                    description="Invalid text category"
+                )
+
+        if pool not in (None, "recorded", "unrecorded"):
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid recording pool")
+
+        if difficulty not in (None, 0, 1, 2):
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid difficulty")
+
+        if not 1 <= batch_size <= 20:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid recording batch size")
+
+        if mode == "mixed_trivia" and batch_size < 2:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Mixed recording requires at least two candidates")
+
+        difficulty_values = {
+            0: 5,
+            1: 13,
+            2: 20
+        }
+
+        difficulty_labels = {
+            5: "easy",
+            13: "medium",
+            20: "hard"
+        }
+
+        from local_question_storage import completed_question_ids
+
+        own_completed = (
+            _completed_recording_question_ids(user_id)
+            | completed_question_ids(user_id)
+        )
+
+        own_excluded = list(own_completed) + [
+            str(qid) for qid in own_completed
+        ]
+
+        own_jeopardy = {
+            qid for qid in own_completed
+            if jeopardy_bank.is_jeopardy_question_id(qid)
+        }
+
+        # Original dataset clips are not human narrations.
+        human_ids = set(_human_recorded_qb_ids())
+
+        # Support historical string and integer question IDs.
+        for qid in list(human_ids):
+            try:
+                human_ids.add(int(qid))
+            except (ValueError, TypeError):
+                pass
+
+        def sample_recording_questions(dataset, category, count):
+            if count <= 0:
+                return []
+
+            query = {
+                "dataset": dataset,
+                "qb_id": {"$ne": None, "$nin": own_excluded},
+                "transcript": {
+                    "$type": "string",
+                    "$regex": r"\S"
+                },
+                "tokenizations.0": {"$exists": True}
+            }
+
+            if category != "any":
+                query["category"] = category
+
+            if difficulty is not None:
+                query["recDifficulty"] = difficulty_values[difficulty]
+
+            def sample(extra, size):
+                if size <= 0:
+                    return []
+
+                sample_size = (
+                    size * 3 if dataset == "qanta" else size
+                )
+
+                rows = list(qtpm.rec_questions.aggregate([
+                    {"$match": {"$and": [query, extra]}},
+                    {"$sample": {"size": sample_size}},
+                    {"$project": {
+                        "_id": 0,
+                        "qb_id": 1,
+                        "transcript": 1,
+                        "tokenizations": 1,
+                        "category": 1,
+                        "recDifficulty": 1
+                    }}
+                ]))
+
+                if dataset == "qanta":
+                    rows = [
+                        row for row in rows
+                        if len(re.findall(
+                            r"\b\w+\b", row["transcript"]
+                        )) >= 80
+                    ]
+
+                return rows[:size]
+
+            def sample_recommended(primary, secondary, count):
+                selected = []
+
+                tiers = [
+                    {
+                        "tournament": "ACF Fall",
+                        "year": {"$gte": 2013},
+                        "difficultyNum": {"$in": [0, 1]}
+                    },
+                    {"difficultyNum": {"$in": [0, 1]}},
+                    {}
+                ]
+
+                for tier in tiers:
+                    for pool_filter in (primary, secondary):
+                        if pool_filter is None:
+                            continue
+
+                        remaining = count - len(selected)
+
+                        if remaining <= 0:
+                            return selected
+
+                        excluded = [
+                            row["qb_id"] for row in selected
+                        ]
+
+                        selected.extend(sample(
+                            {"$and": [
+                                pool_filter,
+                                tier,
+                                {"qb_id": {"$nin": excluded}}
+                            ]},
+                            remaining
+                        ))
+
+                return selected
+
+            ids = list(human_ids)
+
+            if pool == "recorded":
+                primary = {"qb_id": {"$in": ids}}
+                secondary = {"qb_id": {"$nin": ids}}
+            elif pool == "unrecorded":
+                primary = {"qb_id": {"$nin": ids}}
+                secondary = {"qb_id": {"$in": ids}}
+            else:
+                primary = {}
+                secondary = None
+
+            if dataset == "audita":
+                from audita_narration_groups import (
+                    narration_key,
+                    sample_unique_narrations,
+                    count_uncovered_audio_questions
+                )
+
+                from local_question_storage import list_batches
+
+                completed_texts = {
+                    narration_key(row.get("transcript"))
+                    for row in qtpm.rec_questions.find({
+                        "dataset": "audita",
+                        "qb_id": {"$in": own_excluded}
+                    }, {"transcript": 1})
+                }
+
+                candidates = qtpm.rec_questions.find(
+                    query,
+                    {
+                        "_id": 0,
+                        "qb_id": 1,
+                        "transcript": 1,
+                        "tokenizations": 1,
+                        "category": 1,
+                        "recDifficulty": 1
+                    }
+                )
+
+                coverage_counts = count_uncovered_audio_questions(
+                    qtpm.database, human_ids
+                )
+
+                pending_texts = {
+                    narration_key(row.get("transcript"))
+                    for row in list_batches("pending")
+                    if row.get("dataset") == "audita"
+                }
+
+                docs = sample_unique_narrations(
+                    candidates, completed_texts,
+                    human_ids, count,
+                    pool="coverage",
+                    coverage_counts=coverage_counts,
+                    pending_texts=pending_texts
+                )
+
+            elif (
+                dataset == "qanta"
+                and recording_preference == "recommended"
+                and difficulty is None
+            ):
+                docs = sample_recommended(
+                    primary, secondary, count
+                )
+
+            else:
+                docs = sample(primary, count)
+
+                if secondary is not None and len(docs) < count:
+                    docs.extend(
+                        sample(secondary, count - len(docs))
+                    )
+
+            results = []
+            seen = set()
+
+            for doc in docs:
+                qid = doc["qb_id"]
+                transcript = doc["transcript"]
+                spans = doc["tokenizations"]
+
+                if qid in seen:
+                    continue
+
+                if not isinstance(spans, list) or not spans:
+                    continue
+
+                if not all(
+                    isinstance(span, (list, tuple))
+                    and len(span) == 2
+                    and all(isinstance(v, int) for v in span)
+                    and 0 <= span[0] < span[1] <= len(transcript)
+                    and transcript[span[0]:span[1]].strip()
+                    for span in spans
+                ):
+                    continue
+
+                if dataset == "qanta":
+                    from recording_segmentation import (
+                        merge_recording_spans
+                    )
+
+                    try:
+                        spans = merge_recording_spans(
+                            transcript, spans
+                        )
+                    except (ValueError, TypeError):
+                        continue
+
+                seen.add(qid)
+
+                # MongoDB stores Python character offsets.
+                # JavaScript substring uses UTF-16 code units.
+                # Keep displayed sentences aligned with server
+                # pre-screening, including supplementary Unicode.
+                frontend_spans = [
+                    [
+                        len(transcript[:start].encode("utf-16-le")) // 2,
+                        len(transcript[:end].encode("utf-16-le")) // 2
+                    ]
+                    for start, end in spans
+                ]
+
+                results.append({
+                    "id": qid,
+                    "transcript": transcript,
+                    "tokenizations": frontend_spans,
+                    "recorded": qid in human_ids
+                                or str(qid) in human_ids,
+                    "category": doc.get("category"),
+                    "dataset": dataset,
+                    "questionFormat": (
+                        "pyramidal" if dataset == "qanta"
+                        else None
+                    ),
+                    "modality": (
+                        "audio" if dataset == "audita"
+                        else "text"
+                    ),
+                    "difficultyTier": difficulty_labels.get(
+                        doc.get("recDifficulty")
+                    )
+                })
+
+            return results
+
+        def sample_jeopardy_candidates(count):
+            if count <= 0 or not jeopardy_category_valid:
+                return []
+
+            from jeopardy_recording import recording_candidates_available
+
+            if not recording_candidates_available():
+                return []
+
+            recorded_ids = {
+                int(item["question"]["qb_id"])
+                for item in _eligible_jeopardy_human_questions()
+            }
+
+            for qid in human_ids:
+                if jeopardy_bank.is_jeopardy_question_id(qid):
+                    recorded_ids.add(int(qid))
+
+            from jeopardy_recording import get_recording_question
+
+            selected = []
+            seen = set()
+
+            def append_question(question):
+                qid = question["qb_id"]
+
+                if qid in seen or int(qid) in own_jeopardy:
+                    return
+
+                seen.add(qid)
+                selected.append(question)
+
+            if pool == "recorded":
+                ids = list(recorded_ids - own_jeopardy)
+                random.shuffle(ids)
+
+                for qid in ids:
+                    question = get_recording_question(qid)
+
+                    if question is None:
+                        continue
+
+                    if jeopardy_category != "any" and (
+                        question.get("topicSelectionEligible")
+                        is not True
+                        or question["broadCategory"]
+                        != normalized_jeopardy_category
+                    ):
+                        continue
+
+                    append_question(question)
+
+                    if len(selected) >= count:
+                        break
+
+            if len(selected) < count:
+                excluded = seen | own_jeopardy | (
+                    recorded_ids if pool == "unrecorded" else set()
+                )
+
+                for question in sample_jeopardy(
+                    count=count - len(selected),
+                    category=jeopardy_category,
+                    exclude_ids=excluded
+                ):
+                    append_question(question)
+
+            if len(selected) < count:
+                for question in sample_jeopardy(
+                    count=count - len(selected),
+                    category=jeopardy_category,
+                    exclude_ids=seen | own_jeopardy
+                ):
+                    append_question(question)
+
+            results = []
+
+            for question in selected:
+                transcript = question["transcript"]
+
+                results.append({
+                    "id": question["qb_id"],
+                    "transcript": transcript,
+                    "tokenizations": [[
+                        0,
+                        len(transcript.encode("utf-16-le")) // 2
+                    ]],
+                    "recorded": question["qb_id"] in recorded_ids,
+                    "category": question["broadCategory"],
+                    "originalCategory": question["originalCategory"],
+                    "dataset": "jeopardy",
+                    "modality": "text",
+                    "questionFormat": "single_clue",
+                    "difficultyTier": None
+                })
+
+            return results
+
+        def sample_text_candidates(count):
+            if count <= 0:
+                return []
+
+            def pyramidal(size):
+                if size <= 0 or not qanta_category_valid:
+                    return []
+
+                return sample_recording_questions(
+                    "qanta", qanta_category, size
+                )
+
+            if question_format == "pyramidal":
+                return pyramidal(count)
+
+            if question_format == "single_clue":
+                return sample_jeopardy_candidates(count)
+
+            pyramidal_count = count // 2
+            single_count = count - pyramidal_count
+
+            if count % 2 and random.choice([True, False]):
+                pyramidal_count, single_count = (
+                    single_count, pyramidal_count
+                )
+
+            first = pyramidal(pyramidal_count)
+            second = sample_jeopardy_candidates(single_count)
+
+            if len(first) < pyramidal_count:
+                second = sample_jeopardy_candidates(
+                    count - len(first)
+                )
+
+            if len(second) < single_count:
+                first = pyramidal(count - len(second))
+
+            results = first + second
+            random.shuffle(results)
+
+            return results[:count]
+
+        if mode == "audio_trivia":
+            results = sample_recording_questions(
+                "audita", audio_category, batch_size
+            )
+
+        elif mode == "text_trivia":
+            results = sample_text_candidates(batch_size)
+
+        else:
+            audio_count = batch_size // 2
+            text_count = batch_size // 2
+
+            if batch_size % 2:
+                if random.choice([True, False]):
+                    audio_count += 1
+                else:
+                    text_count += 1
+
+            results = sample_recording_questions(
+                "audita", audio_category, audio_count
+            ) + sample_text_candidates(text_count)
+
+            random.shuffle(results)
+
+        if not results:
+            return _make_err_response(
+                "No recording questions found for the selected categories and difficulty",
+                "questions_not_found",
+                HTTPStatus.NOT_FOUND,
+                log_msg=True
+            )
+
+        return {
+            "results": results,
+            "errors": []
+        }
+
     @app.get("/question/unrec")
     def unrec_question_resource():
         """
@@ -2384,9 +7214,27 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
 
         POST: Upload a batch of unrecorded questions.
         """
-        _block_users()
+        user_id = _verify_id_token()["uid"]
+        _block_users(user_id)
         difficulty = request.args.get("difficultyType")
         batch_size = request.args.get("batchSize")
+
+        mode = request.args.get("questionMode")
+
+        if mode:
+            try:
+                difficulty_number = (
+                    int(difficulty) if difficulty is not None else None
+                )
+                batch_number = int(batch_size or 4)
+            except (ValueError, TypeError):
+                abort(HTTPStatus.BAD_REQUEST,
+                      description="Invalid recording selection arguments")
+
+            return _pick_modality_recording_questions(
+                mode, difficulty_number, batch_number, user_id
+            )
+
         category = request.args.get("category")
         pool = request.args.get("pool")
         if category and category not in question_categories.ALL_BUCKETS:
@@ -2748,14 +7596,31 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         submission_name = _get_next_submission_name()
         _debug_variable("submission_name", submission_name)
         submission_path = os.path.join(directory, submission_name)
-        recording.save(submission_path + ".wav")
-        app.logger.info("Saved recording successfully")
+        wav_temp = submission_path + ".wav.tmp"
+        json_temp = submission_path + ".json.tmp"
 
-        app.logger.info("Writing metadata...")
-        _debug_variable("metadata", metadata)
-        with open(submission_path + ".json", "w") as meta_f:
-            meta_f.write(bson.json_util.dumps(metadata))
-        app.logger.info("Successfully wrote metadata")
+        try:
+            recording.save(wav_temp)
+
+            with open(json_temp, "w") as meta_f:
+                meta_f.write(bson.json_util.dumps(metadata))
+
+            # The watcher requires both final filenames.
+            os.replace(wav_temp, submission_path + ".wav")
+            os.replace(json_temp, submission_path + ".json")
+
+        except Exception:
+            for file_path in (
+                wav_temp,
+                json_temp,
+                submission_path + ".wav",
+                submission_path + ".json"
+            ):
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+            raise
+
+        app.logger.info("Recording and metadata published successfully")
         return submission_name
 
     def _save_recording_batch(directory: str, submissions: List[Tuple[werkzeug.datastructures.FileStorage, dict]]):
@@ -2787,6 +7652,21 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 meta_f.write(bson.json_util.dumps(metadata))
             app.logger.info("Successfully wrote metadata")
             submission_names.append(submission_name)
+
+        # Publish readiness only after the entire batch is written.
+        import json
+
+        marker = os.path.join(
+            directory,
+            base_submission_name + "_batch.ready"
+        )
+
+        temporary_marker = marker + ".tmp"
+
+        with open(temporary_marker, "w") as marker_file:
+            json.dump(submission_names, marker_file)
+
+        os.replace(temporary_marker, marker)
 
         return submission_names
 

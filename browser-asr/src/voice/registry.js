@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 // Screen-local voice commands.
 //
@@ -49,4 +49,33 @@ export function useVoiceCommands(key, intents) {
     setProvider(key, () => ref.current);
     return () => clearProvider(key);
   }, [key]);
+}
+
+
+let postgameVoiceAllowed = false;
+const postgameWatchers = new Set();
+
+export function setPostgameVoiceAllowed(allowed) {
+  const next = !!allowed;
+
+  if (next === postgameVoiceAllowed) return;
+
+  postgameVoiceAllowed = next;
+
+  postgameWatchers.forEach(fn => {
+    try { fn(next); } catch (e) {}
+  });
+}
+
+export function usePostgameVoiceAllowed() {
+  const [allowed, setAllowed] = useState(postgameVoiceAllowed);
+
+  useEffect(() => {
+    postgameWatchers.add(setAllowed);
+    setAllowed(postgameVoiceAllowed);
+
+    return () => postgameWatchers.delete(setAllowed);
+  }, []);
+
+  return allowed;
 }

@@ -11,6 +11,7 @@ from typing import Dict, Any, List, Tuple, Optional, Union
 from uuid import uuid4
 
 import gridfs
+from audio_storage import store_audio, read_audio, audio_path
 import pyAesCrypt
 import pymongo
 from pymongo import UpdateOne
@@ -102,6 +103,37 @@ class QuizzrTPM:
         self.logger.debug("Updating audio document with results from processing...")
         proc_audio_entry = audio_doc.copy()
         proc_audio_entry.update(arguments)
+
+        # Review status must be controlled by the server,
+        # not supplied through legacy processing arguments.
+        requires_review = audio_doc.get("recType") == "normal"
+
+        if requires_review:
+            from uuid import uuid4
+
+            for field in (
+                "reviewedAt",
+                "reviewedBy",
+                "reviewReason",
+                "recordingCreditAwarded",
+                "recordingCreditAwardedAt"
+            ):
+                proc_audio_entry.pop(field, None)
+
+            proc_audio_entry["recType"] = "normal"
+            proc_audio_entry["userId"] = audio_doc.get("userId")
+            proc_audio_entry["qb_id"] = audio_doc.get("qb_id")
+            proc_audio_entry["_id"] = audio_doc["_id"]
+            proc_audio_entry["reviewStatus"] = "pending"
+            proc_audio_entry["submittedAt"] = datetime.utcnow()
+            proc_audio_entry["recordingScore"] = 0
+            proc_audio_entry["batchUUID"] = (
+                audio_doc.get("batchUUID") or str(uuid4())
+            )
+            proc_audio_entry["tokenizationId"] = (
+                audio_doc.get("tokenizationId", 0)
+            )
+
         self._debug_variable("proc_audio_entry", proc_audio_entry)
 
         self.audio.insert_one(proc_audio_entry)
@@ -113,9 +145,10 @@ class QuizzrTPM:
 
         rec_doc = {"id": audio_doc["_id"], "recType": audio_doc["recType"]}
 
-        err = self.add_rec_to_question(qid, rec_doc, sid)
-        if err:
-            errs.append(err)
+        if not requires_review:
+            err = self.add_rec_to_question(qid, rec_doc, sid)
+            if err:
+                errs.append(err)
 
         user_id = audio_doc.get("userId")
         err = self.add_rec_to_user(user_id, rec_doc)
@@ -212,6 +245,9 @@ class QuizzrTPM:
                 continue
             for rec_doc in rec_docs:
                 update_batch.append(UpdateOne({"_id": user_id}, {"$push": {"recordedAudios": rec_doc}}))
+        if not update_batch:
+            return errs
+
         results = self.users.bulk_write(update_batch)
         # FIXME: Message does not count the number of user documents updated, rather the number of successful updates.
         self.logger.info(f"Successfully updated {results.matched_count} of {len(uid2rec_docs)} user documents")
@@ -247,7 +283,16 @@ class QuizzrTPM:
             doc["_id"]: doc
             for doc in self.audio.find(
                 {"_id": {"$in": audio_ids}},
-                {"qb_id": 1, "correct": 1, "expectedAnswer": 1, "transcript": 1}
+                {
+                    "qb_id": 1,
+                    "correct": 1,
+                    "expectedAnswer": 1,
+                    "transcript": 1,
+                    "reviewStatus": 1,
+                    "batchUUID": 1,
+                    "recordingScore": 1,
+                    "potentialRecordingScore": 1
+                }
             )
         }
 
@@ -256,6 +301,29 @@ class QuizzrTPM:
             doc["qb_id"]: doc["transcript"]
             for doc in self.rec_questions.find({"qb_id": {"$in": qb_ids}}, {"qb_id": 1, "transcript": 1})
         }
+
+        # Retrieve Jeopardy question references from SQLite.
+        # Do not duplicate canonical questions in MongoDB.
+        from jeopardy_question_bank import (
+            is_jeopardy_question_id
+        )
+        from jeopardy_recording import (
+            get_recording_question
+        )
+
+        for qb_id in set(qb_ids):
+
+            if not is_jeopardy_question_id(qb_id):
+                continue
+
+            # Reserved Jeopardy IDs must never use MongoDB
+            # question documents as a fallback.
+            questions.pop(qb_id, None)
+
+            question = get_recording_question(qb_id)
+
+            if question is not None:
+                questions[qb_id] = question["transcript"]
 
         history = []
         seen_qb_ids = set()
@@ -267,9 +335,13 @@ class QuizzrTPM:
             # A question read in multiple parts (segmented by sentenceId) produces one recording per
             # sentence but should surface as a single history entry.
             if rec_type == "normal" and qb_id is not None:
-                if qb_id in seen_qb_ids:
+                submission_key = (
+                    qb_id,
+                    audio_doc.get("batchUUID") or "legacy"
+                )
+                if submission_key in seen_qb_ids:
                     continue
-                seen_qb_ids.add(qb_id)
+                seen_qb_ids.add(submission_key)
 
             entry = {
                 "id": rec_doc["id"],
@@ -283,6 +355,25 @@ class QuizzrTPM:
                 entry["expectedAnswer"] = audio_doc.get("expectedAnswer")
             else:
                 entry["avgRating"] = rec_doc.get("avgRating")
+                entry["reviewStatus"] = audio_doc.get(
+                    "reviewStatus", "unreviewed"
+                )
+
+                batch_id = audio_doc.get("batchUUID")
+
+                if batch_id and entry["reviewStatus"] == "approved":
+                    entry["recordingPoints"] = sum(
+                        doc.get("recordingScore", 0) or 0
+                        for doc in audio_docs.values()
+                        if doc.get("batchUUID") == batch_id
+                        and doc.get("reviewStatus") == "approved"
+                    )
+                elif entry["reviewStatus"] == "approved":
+                    entry["recordingPoints"] = (
+                        audio_doc.get("recordingScore", 0) or 0
+                    )
+                else:
+                    entry["recordingPoints"] = 0
             history.append(entry)
 
         return history[start:end]
@@ -296,19 +387,19 @@ class QuizzrTPM:
         :return: The generated audio ID (also the GridFS file _id and the Audio document _id)
         """
         audio_id = str(uuid4())
-        self.fs.put(
+        storage_backend = store_audio(
+            self.fs,
+            audio_id,
             wav_bytes,
-            _id=audio_id,
-            filename=audio_id + ".wav",
-            contentType="audio/wav",
             recType=metadata.get("recType"),
         )
         entry = {"_id": audio_id, "version": self.config["VERSION"]}
         for k, v in metadata.items():
             if not k.startswith("__"):
                 entry[k] = v
+        entry["storageBackend"] = storage_backend
         self.audio.insert_one(entry)
-        self.logger.info(f"Stored answer recording '{audio_id}' in GridFS + Audio collection")
+        self.logger.info(f"Stored answer recording '{audio_id}' in {storage_backend} + Audio collection")
 
         uid = metadata.get("userId")
         if uid:
@@ -322,12 +413,10 @@ class QuizzrTPM:
         :param audio_id: The audio ID (GridFS file _id)
         :return: An io.BytesIO handle positioned at the start, or None if the blob is not in GridFS
         """
-        if not self.fs.exists(audio_id):
+        raw = read_audio(self.fs, audio_id)
+        if raw is None:
             return None
-        grid_out = self.fs.get(audio_id)
-        fh = io.BytesIO(grid_out.read())
-        fh.seek(0)
-        return fh
+        return io.BytesIO(raw)
 
     def get_file_blob(self, blob_path: str):
         """
@@ -569,18 +658,17 @@ class QuizzrTPM:
         """
         file2blob = {}
 
-        self.logger.info(f"Storing {len(file_paths)} file(s) in GridFS...")
+        self.logger.info(f"Storing {len(file_paths)} audio file(s)...")
         upload_count = 0
         for file_path in file_paths:
             file_name = os.path.basename(file_path)
             with open(file_path, "rb") as f:
                 wav_bytes = f.read()
             blob_name = str(uuid4())
-            self.fs.put(
+            store_audio(
+                self.fs,
+                blob_name,
                 wav_bytes,
-                _id=blob_name,
-                filename=blob_name + ".wav",
-                contentType="audio/wav",
                 subdir=subdir,
             )
             file2blob[file_name] = blob_name
@@ -647,7 +735,20 @@ class QuizzrTPM:
             for k, v in metadata.items():
                 if not k.startswith("__"):
                     entry[k] = v
+            stored_path = audio_path(audio_id)
+
+            if stored_path is not None and stored_path.is_file():
+                entry["storageBackend"] = "filesystem"
+            elif self.fs.exists(audio_id):
+                entry["storageBackend"] = "gridfs"
+            else:
+                raise RuntimeError(
+                    f"Missing stored audio: {audio_id}"
+                )
+
             if metadata["recType"] in processing_list:
+                entry["reviewStatus"] = "pending"
+                entry["submittedAt"] = datetime.utcnow()
                 entry["vtt"] = sub2vtt[submission]
                 entry["score"] = sub2score[submission]
                 # TODO: Support for questions segmented into multiple documents
@@ -655,17 +756,11 @@ class QuizzrTPM:
                     qid2rec_docs[metadata["qb_id"]] = []
                 qid2rec_docs[metadata["qb_id"]].append({"id": audio_id, "recType": metadata["recType"]})
 
-                if uid not in user_batch_uuids:
-                    user_batch_uuids[uid] = set()
-                if uid not in user_cumulative_scores:
-                    user_cumulative_scores[uid] = 0
-
+                # Preserve potential recording credit, but do not
+                # award it until the submission is manually approved.
                 rec_score = self.calculate_rec_score(metadata["qb_id"])
-                entry["recordingScore"] = rec_score
-                if metadata["batchUUID"] not in user_batch_uuids[uid]:
-                    user_cumulative_scores[uid] += rec_score
-
-                user_batch_uuids[uid].add(metadata["batchUUID"])
+                entry["potentialRecordingScore"] = rec_score
+                entry["recordingScore"] = 0
             if metadata["recType"] not in processing_list:
                 other_audio_batch.append(entry)
             else:
@@ -685,7 +780,12 @@ class QuizzrTPM:
             question_rec_results = None
         else:
             question_rec_results = self.audio.insert_many(question_audio_batch)
-            self.add_recs_to_questions(qid2rec_docs)
+
+            # Recordings remain pending until a human reviewer approves them.
+            # Do not associate pending recordings with playable questions.
+            self.logger.info(
+                "Question recordings stored for manual review"
+            )
             self.logger.info(f"Inserted {len(question_rec_results.inserted_ids)} question recording(s) into the Audio collection")
 
         if not other_audio_batch:
@@ -752,45 +852,15 @@ class QuizzrTPM:
 
         self.leaderboard.bulk_write(update_batch)
 
-    def rollover_game_leaderboard(self):
-        """
-        Enforce monthly reset of the gameplay leaderboard.
-
-        Note: The gameplay leaderboard will only reset when this function is called and at least 1 user has not played
-        in the current month.
-        """
-        cursor = self.leaderboard.find(
-            {"lastGameUpdate": {"$exists": True}},
-            sort=[("gameScore", pymongo.DESCENDING)],
-            projection={"_id": 1, "lastGameUpdate": 1, "gameScore": 1, "username": 1, "gameRank": 1})
-        now = datetime.now()
-        leaderboard = []
-        last_update_keep = None
-        for i, profile in enumerate(cursor):
-            last_update = datetime.fromisoformat(profile["lastGameUpdate"])
-            if last_update.month != now.month:
-                # Assuming that users somehow do not have different last_update_keeps.
-                last_update_keep = last_update
-                self.leaderboard.update_one(
-                    {"_id": profile["_id"]},
-                    {"$set": {"gameScore": 0, "lastGameUpdate": now.isoformat()}}
-                )
-                # Add entry to archived leaderboard
-                leaderboard.append({
-                    "userId": profile["_id"],
-                    "username": profile["username"],
-                    "score": profile["gameScore"],
-                    "rank": profile["gameRank"]
-                })
-
-        # Archive leaderboard only if users have been reset.
-        if leaderboard:
-            self.leaderboard_archive.insert_one({
-                "type": "gameplay",
-                "month": last_update_keep.strftime("%b"),
-                "year": last_update_keep.year,
-                "leaderboard": leaderboard
-            })
+    def rollover_game_leaderboard(self, session=None):
+        """Archive expired gameplay scores atomically."""
+        return self._rollover_leaderboard(
+            "gameplay",
+            "gameScore",
+            "gameRank",
+            "lastGameUpdate",
+            session=session
+        )
 
     def change_audio_leaderboard_entries(self, leaderboard_update):
         """
@@ -811,19 +881,164 @@ class QuizzrTPM:
         self.leaderboard.bulk_write(update_batch)
         self.rank_audio_leaderboard()
 
-    def change_audio_leaderboard_entry(self, filter_, score):
+    def change_audio_leaderboard_entry(self, filter_, score, session=None):
         """
         Modify the audio score of a single user and run leaderboard maintenance tasks.
 
         :param filter_: A mongoDB filter to find the user to modify
         :param score: The amount by which the user's score is changed. Accepts negative values
         """
-        self.rollover_audio_leaderboard()
+        self.rollover_audio_leaderboard(session=session)
         now = datetime.now().isoformat()
-        self.leaderboard.update_one(filter_, {"$inc": {"audioScore": score}, "$set": {"lastAudioUpdate": now}})
-        self.rank_audio_leaderboard()
 
-    def rank_audio_leaderboard(self):
+        result = self.leaderboard.update_one(
+            filter_,
+            {
+                "$inc": {"audioScore": score},
+                "$set": {"lastAudioUpdate": now}
+            },
+            session=session
+        )
+
+        if session is not None and result.matched_count != 1:
+            raise RuntimeError("Recording leaderboard profile not found")
+
+        self.rank_audio_leaderboard(session=session)
+
+    def revoke_recording_credit(
+            self, user_id, score, awarded_at, session
+    ):
+        """Revoke recording credit from its original award month."""
+
+        if session is None:
+            raise RuntimeError("Credit reversal requires a transaction")
+
+        if score <= 0:
+            raise ValueError("Invalid recording credit")
+
+        if not isinstance(awarded_at, datetime):
+            raise ValueError("Missing or invalid credit award timestamp")
+
+        self.rollover_audio_leaderboard(session=session)
+
+        now = datetime.now()
+
+        # Existing recording award timestamps are stored in UTC.
+        if awarded_at.tzinfo is None:
+            from datetime import timezone
+            awarded_at = awarded_at.replace(tzinfo=timezone.utc)
+
+        awarded_at = awarded_at.astimezone()
+
+        award_period = (awarded_at.year, awarded_at.month)
+        current_period = (now.year, now.month)
+
+        if award_period > current_period:
+            raise RuntimeError("Recording credit has a future timestamp")
+
+        if award_period < current_period:
+            raise RuntimeError(
+                "Historical recording credit requires manual reconciliation"
+            )
+
+        if award_period == current_period:
+
+            profile = self.leaderboard.find_one(
+                {"_id": user_id},
+                session=session
+            )
+
+            if not profile or profile.get("audioScore", 0) < score:
+                raise RuntimeError(
+                    "Insufficient current recording credit"
+                )
+
+            self.change_audio_leaderboard_entry(
+                {"_id": user_id},
+                -score,
+                session=session
+            )
+
+            return
+
+        months = [
+            "Jan", "Feb", "Mar", "Apr",
+            "May", "Jun", "Jul", "Aug",
+            "Sep", "Oct", "Nov", "Dec"
+        ]
+
+        archive_filter = {
+            "type": "recording",
+            "year": awarded_at.year,
+            "month": months[awarded_at.month - 1]
+        }
+
+        archives = list(
+            self.leaderboard_archive.find(
+                archive_filter,
+                session=session
+            )
+        )
+
+        if len(archives) != 1:
+            raise RuntimeError(
+                "Missing or ambiguous recording leaderboard archive"
+            )
+
+        archive = archives[0]
+        entries = archive.get("leaderboard", [])
+
+        matching = [
+            entry for entry in entries
+            if entry["userId"] == user_id
+        ]
+
+        if len(matching) != 1:
+            raise RuntimeError(
+                "Archived recording credit not found"
+            )
+
+        if matching[0]["score"] < score:
+            raise RuntimeError(
+                "Insufficient archived recording credit"
+            )
+
+        matching[0]["score"] -= score
+
+        ranked = sorted(
+            entries,
+            key=lambda entry: (
+                -entry["score"],
+                entry["username"].casefold(),
+                str(entry["userId"])
+            )
+        )
+
+        previous_score = None
+        previous_rank = None
+
+        for index, entry in enumerate(ranked, start=1):
+
+            if entry["score"] <= 0:
+                entry["rank"] = None
+                continue
+
+            if entry["score"] != previous_score:
+                previous_rank = index
+
+            entry["rank"] = previous_rank
+            previous_score = entry["score"]
+
+        result = self.leaderboard_archive.update_one(
+            {"_id": archive["_id"]},
+            {"$set": {"leaderboard": ranked}},
+            session=session
+        )
+
+        if result.matched_count != 1:
+            raise RuntimeError("Archived credit reversal failed")
+
+    def rank_audio_leaderboard(self, session=None):
         """
         Update the ranks of each user in the game leaderboard.
         """
@@ -831,53 +1046,206 @@ class QuizzrTPM:
         cursor = self.leaderboard.find(
             {"audioScore": {"$exists": True}},
             sort=[("audioScore", pymongo.DESCENDING)],
-            projection={"_id": 1, "audioScore": 1}
+            projection={"_id": 1, "audioScore": 1},
+            session=session
         )
 
         for i, entry in enumerate(cursor):
             rank = i + 1 if entry["audioScore"] > 0 else None
             update_batch.append(UpdateOne({"_id": entry["_id"]}, {"$set": {"audioRank": rank}}))
 
-        self.leaderboard.bulk_write(update_batch)
+        if update_batch:
+            self.leaderboard.bulk_write(
+                update_batch,
+                session=session
+            )
 
-    def rollover_audio_leaderboard(self):
-        """
-        Enforce monthly reset of the audio leaderboard.
+    def rollover_audio_leaderboard(self, session=None):
+        """Archive expired recording scores atomically."""
+        return self._rollover_leaderboard(
+            "recording",
+            "audioScore",
+            "audioRank",
+            "lastAudioUpdate",
+            session=session
+        )
 
-        Note: The audio leaderboard will only reset when this function is called and at least 1 user has not submitted a
-        recording in the current month.
-        """
-        cursor = self.leaderboard.find(
-            {"lastAudioUpdate": {"$exists": True}},
-            sort=[("audioScore", pymongo.DESCENDING)],
-            projection={"_id": 1, "lastAudioUpdate": 1, "audioScore": 1, "username": 1, "audioRank": 1})
-        now = datetime.now()
-        leaderboard = []
-        last_update_keep = None
-        for i, profile in enumerate(cursor):
-            last_update = datetime.fromisoformat(profile["lastAudioUpdate"])
-            if last_update.month != now.month:
-                last_update_keep = last_update
-                self.leaderboard.update_one(
-                    {"_id": profile["_id"]},
-                    {"$set": {"audioScore": 0, "lastAudioUpdate": now.isoformat()}}
+    def _rollover_leaderboard(
+        self,
+        kind,
+        score_field,
+        rank_field,
+        date_field,
+        session=None
+    ):
+        """Archive each expired month separately."""
+
+        if session is None:
+            with self.mongodb_client.start_session() as own_session:
+                return own_session.with_transaction(
+                    lambda active_session:
+                        self._rollover_leaderboard(
+                            kind,
+                            score_field,
+                            rank_field,
+                            date_field,
+                            session=active_session
+                        )
                 )
-                # Add entry to archived leaderboard
-                leaderboard.append({
+
+        now = datetime.now()
+        current_period = (now.year, now.month)
+
+        groups = {}
+        expired = []
+
+        cursor = self.leaderboard.find(
+            {date_field: {"$exists": True}},
+            {
+                "_id": 1,
+                "username": 1,
+                date_field: 1,
+                score_field: 1,
+                rank_field: 1
+            },
+            session=session
+        )
+
+        for profile in cursor:
+            timestamp = profile.get(date_field)
+
+            try:
+                last_update = (
+                    timestamp
+                    if isinstance(timestamp, datetime)
+                    else datetime.fromisoformat(timestamp)
+                )
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    "Invalid leaderboard timestamp"
+                )
+
+            previous_period = (
+                last_update.year,
+                last_update.month
+            )
+
+            if previous_period >= current_period:
+                continue
+
+            score = profile.get(score_field, 0) or 0
+
+            if score != 0:
+                groups.setdefault(
+                    previous_period, []
+                ).append({
                     "userId": profile["_id"],
                     "username": profile["username"],
-                    "score": profile["audioScore"],
-                    "rank": profile["audioRank"]
+                    "score": score,
+                    "rank": None
                 })
 
-        # Archive leaderboard only if users have been reset.
-        if leaderboard:
-            self.leaderboard_archive.insert_one({
-                "type": "recording",
-                "month": last_update_keep.strftime("%b"),
-                "year": last_update_keep.year,
-                "leaderboard": leaderboard
-            })
+            expired.append(profile["_id"])
+
+        months = [
+            "Jan", "Feb", "Mar", "Apr",
+            "May", "Jun", "Jul", "Aug",
+            "Sep", "Oct", "Nov", "Dec"
+        ]
+
+        for (year, month), entries in groups.items():
+            archive_filter = {
+                "type": kind,
+                "year": year,
+                "month": months[month - 1]
+            }
+
+            archives = list(
+                self.leaderboard_archive.find(
+                    archive_filter,
+                    session=session
+                )
+            )
+
+            if len(archives) > 1:
+                raise RuntimeError(
+                    "Duplicate leaderboard archives detected"
+                )
+
+            merged = {}
+
+            if archives:
+                for entry in archives[0].get(
+                    "leaderboard", []
+                ):
+                    uid = entry["userId"]
+
+                    if uid in merged:
+                        raise RuntimeError(
+                            "Duplicate archived participant"
+                        )
+
+                    merged[uid] = dict(entry)
+
+            for entry in entries:
+                uid = entry["userId"]
+
+                if uid in merged:
+                    raise RuntimeError(
+                        "Overlapping current and archived scores"
+                    )
+
+                merged[uid] = entry
+
+            ranked = sorted(
+                merged.values(),
+                key=lambda entry: (
+                    -entry["score"],
+                    entry["username"].casefold(),
+                    str(entry["userId"])
+                )
+            )
+
+            previous_score = None
+            previous_rank = None
+
+            for index, entry in enumerate(
+                ranked, start=1
+            ):
+                if entry["score"] <= 0:
+                    entry["rank"] = None
+                    continue
+
+                if entry["score"] != previous_score:
+                    previous_rank = index
+
+                entry["rank"] = previous_rank
+                previous_score = entry["score"]
+
+            self.leaderboard_archive.update_one(
+                archive_filter,
+                {"$set": {"leaderboard": ranked}},
+                upsert=True,
+                session=session
+            )
+
+        if expired:
+            result = self.leaderboard.update_many(
+                {"_id": {"$in": expired}},
+                {
+                    "$set": {
+                        score_field: 0,
+                        rank_field: None,
+                        date_field: now.isoformat()
+                    }
+                },
+                session=session
+            )
+
+            if result.matched_count != len(expired):
+                raise RuntimeError(
+                    "Incomplete leaderboard rollover"
+                )
 
     def get_profile(self, user_id: str, visibility: str) -> Optional[dict]:
         """
@@ -1063,17 +1431,59 @@ class QuizzrTPM:
             if (not lower_bound or lower_bound <= rec_difficulty) and (not upper_bound or rec_difficulty < upper_bound):
                 return difficulty
 
-    def calculate_rec_score(self, qb_id):
-        """
-        Calculate the recording score based on a question.
+    @staticmethod
+    def calculate_recording_points(transcript):
+        """Calculate recording credit based on reference word count."""
+        import re
+        import math
 
-        :param qb_id: The ID of the question to use.
-        :return: The score
-        """
-        doc = self.unrec_questions.find_one({"qb_id": qb_id})
+        if not isinstance(transcript, str):
+            return 0
+
+        clean_text = re.sub(r"<[^>]+>", " ", transcript)
+        word_count = len(clean_text.split())
+
+        if word_count == 0:
+            return 0
+
+        return 2 + math.ceil(word_count / 5)
+
+    def calculate_rec_score(self, qb_id):
+        """Calculate recording credit independently of trivia difficulty."""
+
+        from jeopardy_question_bank import is_jeopardy_question_id
+
+        if is_jeopardy_question_id(qb_id):
+            from jeopardy_recording import get_recording_question
+
+            question = get_recording_question(qb_id)
+
+            if question is None:
+                raise ValueError(
+                    "Jeopardy recording reference not authorized"
+                )
+
+            return self.calculate_recording_points(
+                question["transcript"]
+            )
+
+        doc = self.unrec_questions.find_one(
+            {"qb_id": qb_id},
+            {"transcript": 1}
+        )
+
         if doc is None:
-            doc = self.rec_questions.find_one({"qb_id": qb_id})
-        return round(doc["recDifficulty"])
+            doc = self.rec_questions.find_one(
+                {"qb_id": qb_id},
+                {"transcript": 1}
+            )
+
+        if doc is None:
+            raise ValueError("Reference question not found")
+
+        return self.calculate_recording_points(
+            doc.get("transcript", "")
+        )
 
     def _debug_variable(self, name: str, v, include_type=False):
         """

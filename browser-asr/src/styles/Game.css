@@ -273,7 +273,10 @@
 }
 
 #game-rate-popup {
-  position: absolute;
+  position: fixed;
+  z-index: 10000;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.18);
+  max-width: 320px;
   bottom: 0;
   right: 0;
   background-color: white;
@@ -447,6 +450,188 @@
   font-size: 1.1rem;
   white-space: normal;
   text-align: center;
+}
+
+
+/* ============================================================
+   Between-question transition panel
+   ============================================================ */
+
+.game-question-transition {
+    width: 100%;
+    box-sizing: border-box;
+    margin: 0.75rem 0;
+    padding: 1rem 1.25rem;
+    border: 1px solid #dfe5f2;
+    border-top: 4px solid var(--transition-color, #6287f7);
+    border-radius: 0.8rem;
+    background: #f7f9ff;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.4rem;
+    animation: question-transition-enter 0.25s ease-out;
+}
+
+.game-transition-eyebrow {
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: #8491a8;
+}
+
+.game-transition-heading {
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: #263858;
+    line-height: 1.3;
+}
+
+.game-transition-category {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--transition-color, #6287f7);
+    line-height: 1.4;
+}
+
+.game-transition-countdown {
+    font-size: 2.5rem;
+    font-weight: 700;
+    line-height: 1.15;
+    color: var(--transition-color, #6287f7);
+    font-variant-numeric: tabular-nums;
+    margin: 0.25rem 0;
+}
+
+.game-transition-progress {
+    width: 85%;
+    max-width: 320px;
+    height: 6px;
+    border-radius: 999px;
+    background: #e0e6f1;
+    overflow: hidden;
+}
+
+.game-transition-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--transition-color, #6287f7);
+    transition: width 0.1s linear;
+}
+
+.game-transition-description {
+    font-size: 0.85rem;
+    color: #75829a;
+    margin-top: 0.25rem;
+}
+
+.game-transition-disabled-note {
+    font-size: 0.72rem;
+    color: #8491a8;
+}
+
+.game-transition-waiting {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: #75829a;
+    padding: 0.75rem 0;
+}
+
+@keyframes question-transition-enter {
+    from {
+        opacity: 0;
+        transform: translateY(4px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .game-question-transition {
+        animation: none;
+    }
+
+    .game-transition-progress-fill {
+        transition: none;
+    }
+}
+
+
+/* Spoken question announcement preference */
+
+.game-announcement-preference {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    margin: 0.35rem 0 0.65rem;
+    font-size: 0.75rem;
+    color: #75829a;
+}
+
+.game-announcement-preference label {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    cursor: pointer;
+    user-select: none;
+}
+
+.game-announcement-preference input {
+    width: 14px;
+    height: 14px;
+    accent-color: #6287f7;
+    cursor: pointer;
+    margin: 0;
+}
+
+
+/* Compact transition layout */
+
+.game-question-transition {
+    width: calc(100% - 2rem);
+    margin: 0.6rem auto;
+    padding: 0.75rem 1rem;
+    gap: 0.3rem;
+    flex-shrink: 0;
+}
+
+.game-transition-heading {
+    font-size: 1.15rem;
+}
+
+.game-transition-countdown {
+    font-size: 2.2rem;
+    margin: 0.15rem 0;
+}
+
+.game-transition-description {
+    margin-top: 0.15rem;
+}
+
+.game-announcement-preference {
+    margin: 0.3rem 0 0.5rem;
+    flex-shrink: 0;
+}
+
+.game-content-wrapper:has(.game-question-transition) {
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.game-content-wrapper:has(.game-question-transition)
+.game-submitted-answer-panel {
+    flex-shrink: 0;
+}
+
+.game-content-wrapper:has(.game-question-transition)
+.game-header-wrapper {
+    flex-shrink: 0;
 }
 
 .game-rate-stars {

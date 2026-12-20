@@ -30,7 +30,21 @@ function VoiceDebug() {
   const [status, setStatus] = useState(micStatus);
   const [visible, setVisible] = useState(loadVisible);
 
-  useEffect(() => watchMic(() => setStatus(micStatus())), []);
+  useEffect(() => {
+    const unwatch = watchMic(
+      () => setStatus(micStatus())
+    );
+
+    const timer = setInterval(
+      () => setStatus(micStatus()),
+      500
+    );
+
+    return () => {
+      unwatch();
+      clearInterval(timer);
+    };
+  }, []);
 
   function hide() {
     setVisible(false);
@@ -45,16 +59,62 @@ function VoiceDebug() {
   return (
     <div className="voicedebug-wrapper">
       <div className="voicedebug-row">
-        <span className={"voicedebug-dot " + (status.listening ? "voicedebug-dot-on" : "")}></span>
+        <span className={"voicedebug-dot " + (status.active ? "voicedebug-dot-on" : "")}></span>
         <span className="voicedebug-label">
           {!browserSupportsSpeechRecognition
             ? 'no Web Speech in this browser'
-            : (status.listening ? 'listening' : 'not listening')}
+            : (status.suspended
+              ? 'suspended'
+              : status.active
+                ? 'listening'
+                : status.requested
+                  ? 'waiting / stopped'
+                  : 'not listening')}
         </span>
         <span className="voicedebug-owner">{owner}</span>
         <span className="voicedebug-close" onClick={hide} title="Hide (localStorage)">×</span>
       </div>
-      <div className="voicedebug-heard">{tail || <i>nothing yet</i>}</div>
+      <div className="voicedebug-heard">
+        {tail || <i>nothing yet</i>}
+      </div>
+
+      <div>
+        Mic: {status.trackLive ? "live" : "none"}
+        {" | "}AEC: {String(status.echoCancellationMode)}
+        {" | "}NS: {status.noiseSuppression ? "on" : "unverified"}
+        {" | "}AGC: {status.autoGainControl ? "on" : "unverified"}
+      </div>
+
+      <div>
+        Audio: {status.audioActive ? "active" : "inactive"}
+        {" | "}Speech: {status.speechActive ? "yes" : "no"}
+      </div>
+
+      <div>
+        Event: {status.lastEvent}
+        {" | "}Error: {status.lastError || "none"}
+      </div>
+
+      <div>
+        Starts: {status.starts}
+        {" | "}Ends: {status.ends}
+        {" | "}Errors: {status.errors}
+        {" | "}Recoveries: {status.recoveryAttempts}
+      </div>
+
+      <div>
+        Last result: {status.lastResultAt
+          ? Math.floor(
+              (Date.now() - status.lastResultAt) / 1000
+            ) + "s ago"
+          : "never"}
+      </div>
+
+      {status.suspended && (
+        <div>
+          Suspended by: {status.suspensions.join(", ")}
+        </div>
+      )}
     </div>
   );
 }

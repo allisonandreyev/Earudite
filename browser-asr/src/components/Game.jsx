@@ -1,3 +1,4 @@
+// JEOPARDY_CATEGORY_SYNC_V2
 import "../styles/Game.css";
 import "../styles/WhitePanel.css";
 import React, { useState, useEffect, useReducer, useRef } from "react";
@@ -13,6 +14,18 @@ import {
   GAMESETTINGS,
 } from "../store";
 import AnswerBox from "./AnswerBox.jsx";
+import { getCategoryLabel } from "../questionCategories";
+import { requestReplay } from "../voice/replayRequest";
+import {
+  useVoiceCommands,
+  setPostgameVoiceAllowed
+} from "../voice/registry";
+import {
+  speakSystemMessage,
+  stopSystemSpeech
+} from "../voice/systemSpeech";
+
+
 import { canSeeQuestionQuality } from "../featureFlags";
 // import axios from 'axios';
 
@@ -26,7 +39,7 @@ import StarBorderIcon from '@material-ui/icons/StarBorder';
 import CheckIcon from '@material-ui/icons/Check';
 import VolumeUpIcon from '@material-ui/icons/VolumeUp';
 
-import { useQuestion } from "online-answering";
+import useTrackedQuestion from "./useTrackedQuestion";
 import { Tooltip } from "react-tippy";
 import {
   ProgressBarVariant,
@@ -34,6 +47,15 @@ import {
 } from "../pkg/StackedProgressBar";
 import Confetti from "react-confetti";
 import { useWindowSize } from "react-use";
+
+const TRANSITION_CATEGORY_COLORS = {
+  geo: "#43A047",
+  name: "#2196F3",
+  person: "#9C27B0",
+  element: "#F44336",
+  pop: "#FF9800",
+  sound: "#795548",
+};
 
 function KeybindControlsInstructions(props) {
   return (
@@ -91,136 +113,140 @@ function PreviousAnswers(props) {
   )
 }
 
-function GameRatePopup(props) {
-  // Shown after each question (and at the end of the game) for the question that just ended.
-  // Two independent parts: thumbs for the recording, and (feature-flagged) 1–5 stars for the question.
+// HUMAN_READING_RATINGS_V1
+
+function GameRatePopup({ target }) {
   const socket = useRecoilValue(SOCKET);
   const authtoken = useRecoilValue(AUTHTOKEN);
-  const profile = useRecoilValue(PROFILE);
-  const showStars = canSeeQuestionQuality(profile);
 
-  const [visible, setVisible] = useState(false);
-  const [voted, setVoted] = useState(false);
-  const [stars, setStars] = useState(0);
-  const [hoverStars, setHoverStars] = useState(0);
-  const [hoverUp, setHoverUp] = useState(false);
-  const [hoverDown, setHoverDown] = useState(false);
-  // Keyed on round AND question: question resets to 1 each round, so watching it alone missed the
-  // last question of every round.
-  const qKey = props.state.round + ":" + props.state.question;
-  const [prevKey, setPrevKey] = useState(qKey);
-
-  function reset() {
-    setVisible(true);
-    setVoted(false);
-    setStars(0);
-    setHoverStars(0);
-    setHoverUp(false);
-    setHoverDown(false);
-  }
+  const [savedVote, setSavedVote] = useState(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const pendingRef = useRef(false);
+  const timerRef = useRef(null);
+  const attemptRef = useRef(0);
 
   useEffect(() => {
-    if(props.finished) {
-      reset();
+    return () => {
+      attemptRef.current += 1;
+      clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  function submitRating(vote) {
+    if (!target || !socket || pendingRef.current) return;
+
+    if (!socket.connected) {
+      setError("Not connected. Please try again.");
+      return;
     }
-  },[props.finished])
 
-  useEffect(() => {
-    if(qKey !== prevKey) {
-      setPrevKey(qKey);
-      // round 1 question 1 is the start of the game: nothing has been played yet
-      if(!(props.state.round === 1 && props.state.question === 1) && props.state.round > 0) {
-        reset();
+    pendingRef.current = true;
+    setPending(true);
+    setError("");
+
+    const attempt = ++attemptRef.current;
+
+    function finish(result) {
+      if (attempt !== attemptRef.current) return;
+
+      attemptRef.current += 1;
+      clearTimeout(timerRef.current);
+
+      pendingRef.current = false;
+      setPending(false);
+
+      if (
+        result &&
+        result.saved === true &&
+        result.streamId === target.streamId &&
+        result.vote === vote
+      ) {
+        setSavedVote(vote);
+      } else {
+        setError(
+          result?.error || "Rating could not be confirmed. Try again."
+        );
       }
     }
-  },[qKey, prevKey, props.state.round, props.state.question])
 
-  function vote(value) {
-    setVoted(true);
-    socket.emit("feedback", { auth: authtoken, vote: value });
+    timerRef.current = setTimeout(() => {
+      finish({
+        saved: false,
+        error: "Rating confirmation timed out. Please try again."
+      });
+    }, 15000);
+
+    socket.emit(
+      "feedback",
+      {
+        auth: authtoken,
+        ratingToken: target.ratingToken,
+        vote: vote
+      },
+      finish
+    );
   }
 
-  function rate(value) {
-    setStars(value);
-    socket.emit("ratequestion", { auth: authtoken, rating: value });
-  }
-
-  if(!visible) {
-    return <div></div>;
-  }
-
-  // Only a person's recording can be rated: computer-voice readings and text-only questions have
-  // no recording worth a thumbs up/down. props.rateRecording comes from the server's
-  // "questionended" event for the question that just ended.
-  const rateRecording = !!props.rateRecording;
-  if(!rateRecording && !showStars) {
-    return <div></div>;
-  }
-
-  const done = (voted || !rateRecording) && (!showStars || stars > 0);
-  if(done) {
-    return (
-      <div id="game-rate-popup">
-        <div class="game-rate-wrapper">
-          <div class="game-rate-header">
-            <div class="game-rate-header-title">
-              Thank you for your feedback!
-            </div>
-          </div>
-        </div>
-      </div>
-    )
-  }
+  if (!target) return null;
 
   return (
     <div id="game-rate-popup">
-      <div class="game-rate-wrapper">
-        {showStars &&
-          <>
-            <div class="game-rate-header">
-              <div class="game-rate-header-title">
-                {stars > 0 ? "Thanks! You rated the question " + stars + "/5" : "How good was that question?"}
-              </div>
-            </div>
-            <div class="game-rate-stars" onMouseLeave={() => setHoverStars(0)}>
-              {[1, 2, 3, 4, 5].map((n) => (
-                <span
-                  key={n}
-                  class="game-rate-star"
-                  role="button"
-                  aria-label={n + " star" + (n > 1 ? "s" : "")}
-                  onMouseEnter={() => setHoverStars(n)}
-                  onClick={() => rate(n)}
-                >
-                  {n <= (hoverStars || stars)
-                    ? <StarIcon style={{ color: "#F5C451" }}/>
-                    : <StarBorderIcon style={{ color: "lightgray" }}/>}
-                </span>
-              ))}
-            </div>
-          </>
-        }
-        {rateRecording &&
-        <div class="game-rate-header" style={showStars ? { marginTop: "0.75rem" } : {}}>
-          <div class="game-rate-header-title">
-            {voted ? "Thanks for rating the recording!" : "How was that recording?"}
+      <div className="game-rate-wrapper">
+        <div className="game-rate-header">
+          <div className="game-rate-header-title">
+            {pending
+              ? "Saving feedback..."
+              : savedVote
+                ? "Thank you! Feedback saved."
+                : "How was that recording?"}
           </div>
-        </div>}
-        {rateRecording && !voted &&
-          <div class="game-rate-btn-wrapper">
-            <div class={"game-rate-btn" + (hoverUp ? " game-rate-btn-green" : "")}
-              onMouseEnter={()=>{setHoverUp(true)}} onMouseLeave={()=>{setHoverUp(false)}} onClick={() => vote("good")}>
-              <ThumbUpIcon style={{ color: hoverUp ? "#B0F5AB" : "lightgray" }}/>
-            </div>
-            <div class={"game-rate-btn" + (hoverDown ? " game-rate-btn-red" : "")}
-              onMouseEnter={()=>{setHoverDown(true)}} onMouseLeave={()=>{setHoverDown(false)}} onClick={() => vote("bad")}>
-              <ThumbDownIcon style={{ color: hoverDown ? "#FC94A1" : "lightgray" }}/>
-            </div>
+        </div>
+
+        <div className="game-rate-btn-wrapper">
+          <button
+            type="button"
+            className="game-rate-btn"
+            aria-label="Good recording"
+            aria-pressed={savedVote === "good"}
+            disabled={pending}
+            onClick={() => submitRating("good")}
+          >
+            <ThumbUpIcon
+              style={{
+                color: savedVote === "good"
+                  ? "#2e9d3a"
+                  : "lightgray"
+              }}
+            />
+          </button>
+
+          <button
+            type="button"
+            className="game-rate-btn"
+            aria-label="Poor recording"
+            aria-pressed={savedVote === "bad"}
+            disabled={pending}
+            onClick={() => submitRating("bad")}
+          >
+            <ThumbDownIcon
+              style={{
+                color: savedVote === "bad"
+                  ? "#d64545"
+                  : "lightgray"
+              }}
+            />
+          </button>
+        </div>
+
+        {error && (
+          <div role="alert" style={{ color: "#d64545" }}>
+            {error}
           </div>
-        }
+        )}
       </div>
     </div>
-  )
+  );
 }
 
 // player display w/ score in-game
@@ -406,6 +432,104 @@ function TeamCard(props) {
   }
 }
 
+function QuestionTransition({ transition, finalScore }) {
+  if (!transition) return null;
+
+  const color =
+    TRANSITION_CATEGORY_COLORS[transition.next_category] ||
+    "#6287f7";
+
+  const heading = transition.final_question
+    ? "Game complete!"
+    : transition.first_question
+      ? "Get ready for your first question"
+      : "Moving to the next question";
+
+  const remaining = Math.max(
+    0,
+    Math.ceil(Number(transition.remaining) || 0)
+  );
+
+  const progress = Math.max(
+    0,
+    Math.min(
+      100,
+      Number(transition.remaining) /
+        Math.max(1, transition.duration) * 100
+    )
+  );
+
+  return (
+    <div
+      className="game-question-transition"
+      style={{ "--transition-color": color }}
+    >
+      <div className="game-transition-eyebrow">
+        {transition.final_question
+          ? "FINAL QUESTION"
+          : `ROUND ${transition.next_round} · QUESTION ${transition.next_question}`}
+      </div>
+
+      <div
+        className="game-transition-heading"
+        role="status"
+      >
+        {heading}
+      </div>
+
+      {transition.final_question && finalScore != null && (
+        <div className="game-transition-category">
+          Final score: {finalScore} points
+        </div>
+      )}
+
+      {transition.next_category && (
+        <div className="game-transition-category">
+          {transition.next_modality === "audio"
+            ? "Audio Trivia — "
+            : transition.next_modality === "text"
+              ? "Text Trivia — "
+              : ""}
+          {transition.next_dataset === "jeopardy"
+            ? transition.next_category
+            : getCategoryLabel(transition.next_category)}
+        </div>
+      )}
+
+      {transition.waiting_for_audio ? (
+        <div className="game-transition-waiting">
+          Preparing the next audio clip...
+        </div>
+      ) : (
+        <>
+          <div className="game-transition-countdown">
+            {remaining}
+          </div>
+
+          <div className="game-transition-progress">
+            <div
+              className="game-transition-progress-fill"
+              style={{ width: progress + "%" }}
+            />
+          </div>
+
+          <div className="game-transition-description">
+            {transition.final_question
+              ? "Preparing your game results..."
+              : "Get ready to listen."}
+          </div>
+        </>
+      )}
+
+      <div className="game-transition-disabled-note">
+        {transition.final_question
+          ? "All questions completed."
+          : "Buzzing is paused until the next question begins."}
+      </div>
+    </div>
+  );
+}
+
 // game hook
 function Game() {
   const profile = useRecoilValue(PROFILE);
@@ -420,6 +544,7 @@ function Game() {
       questionTime: 0,
       buzzTime: 0,
       gapTime: 0,
+      transition: null,
       inGame: true,
       answerText: "",
       prevAnswers: [],
@@ -457,14 +582,279 @@ function Game() {
   // for HLS
   const [token, setToken] = useState("");
   const [rid, setRid] = useState("");
+  const currentRatingTargetRef = useRef(null);
+  const [ratingTarget, setRatingTarget] = useState(null);
+
   const [classifiable, setClassifiable] = useState(true);
   // Question mode, per question, from the server's hlsupdate. In the read-aloud modes the prompt is
   // spoken before the clip and its text stays hidden until the question ends.
   const [showText, setShowText] = useState(true);
   const [reader, setReader] = useState(null);
-  // Who read the question that just ended ("human" / "tts" / null): decides whether the rating
-  // popup offers "How was that recording?".
-  const [endedReader, setEndedReader] = useState(null);
+  const [questionModality, setQuestionModality] = useState(null);
+  const [questionTranscript, setQuestionTranscript] = useState("");
+  const [questionCategory, setQuestionCategory] = useState(null);
+  const [questionDataset, setQuestionDataset] = useState(null);
+
+  const [announcementsEnabled, setAnnouncementsEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem(
+        "earudite_transition_announcements"
+      ) !== "off";
+    } catch (e) {
+      return true;
+    }
+  });
+
+  const announcedTransitionRef = useRef(null);
+  const announcementTimerRef = useRef(null);
+  const announcementStartRef = useRef(null);
+  const announcementGenerationRef = useRef(0);
+
+  const questionPlaybackBlockedRef = useRef(true);
+
+  function blockQuestionPlayback() {
+    questionPlaybackBlockedRef.current = true;
+
+    const video = document.getElementById("hls");
+
+    if (video) {
+      video.muted = true;
+      video.pause();
+    }
+  }
+
+  function unblockQuestionPlayback() {
+    questionPlaybackBlockedRef.current = false;
+
+    const video = document.getElementById("hls");
+
+    if (video) {
+      video.muted = false;
+    }
+  }
+
+  const personalScore = Array.isArray(state.points)
+    ? state.points.find(
+        team => team && Object.prototype.hasOwnProperty.call(team, username)
+      )?.[username]
+    : state.points?.[username];
+
+  const transitionId = state.transition
+    ? state.transition.id
+    : null;
+
+  function cancelAnnouncement() {
+    announcementGenerationRef.current += 1;
+    if (announcementStartRef.current !== null) {
+      clearTimeout(announcementStartRef.current);
+      announcementStartRef.current = null;
+    }
+
+    if (announcementTimerRef.current !== null) {
+      clearTimeout(announcementTimerRef.current);
+      announcementTimerRef.current = null;
+    }
+
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }
+
+  function toggleAnnouncements() {
+    const enabled = !announcementsEnabled;
+
+    setAnnouncementsEnabled(enabled);
+
+    try {
+      window.localStorage.setItem(
+        "earudite_transition_announcements",
+        enabled ? "on" : "off"
+      );
+    } catch (e) {
+      // Preference remains available for this session.
+    }
+
+    if (!enabled) cancelAnnouncement();
+  }
+
+  useEffect(() => {
+    if (!transitionId) {
+      cancelAnnouncement();
+      return;
+    }
+
+    // Question audio must remain silent throughout feedback,
+    // even when spoken announcements are disabled.
+    blockQuestionPlayback();
+
+    if (!announcementsEnabled) return;
+
+    if (!("speechSynthesis" in window)) return;
+    if (!("SpeechSynthesisUtterance" in window)) return;
+
+    if (announcedTransitionRef.current === transitionId) return;
+
+    // Do not start an announcement when joining a gap late
+    // or when a custom lobby has a very short gap.
+    const remaining = Number(state.transition.remaining);
+
+    if (remaining < 3.5) return;
+
+    announcedTransitionRef.current = transitionId;
+
+    const parts = [];
+
+    const canonical = String(state.correctAnswer || "").trim();
+    const submitted = String(lastSubmittedAnswer || "").trim();
+
+    if (state.transition.first_question) {
+      parts.push("Get ready for your first question.");
+    } else {
+      if (lastAnswerEvaluationFailed) {
+        parts.push(
+          "Your answer could not be evaluated. No points were deducted."
+        );
+      } else if (lastBuzzTimedOut && !submitted) {
+        parts.push("Time is up.");
+      } else if (submitted) {
+        if (lastAnswerCorrect === true) {
+          parts.push("Your answer is correct.");
+        } else {
+          if (lastAnswerCorrect === false) {
+            parts.push("Incorrect.");
+          }
+
+          parts.push(`Your submitted answer was ${submitted}.`);
+        }
+      } else {
+        parts.push("No answer submitted.");
+      }
+
+      if (canonical) {
+        if (submitted && lastAnswerCorrect === true) {
+          parts.push(`The answer is ${canonical}.`);
+        } else {
+          parts.push(`The correct answer is ${canonical}.`);
+        }
+      }
+
+      if (state.transition.final_question) {
+        parts.push("Game over.");
+
+        if (Number.isFinite(personalScore)) {
+          parts.push(
+            `Your final score is ${personalScore} points.`
+          );
+        }
+      } else {
+        parts.push(
+          `Moving to question ${state.transition.next_question}.`
+        );
+      }
+    }
+
+    if (
+      state.transition.next_dataset !== "jeopardy" &&
+      state.transition.next_category &&
+      (
+        state.transition.first_question ||
+        state.transition.category_changed
+      )
+    ) {
+      parts.push(
+        `${
+          state.transition.next_modality === "audio"
+            ? "Audio Trivia. "
+            : state.transition.next_modality === "text"
+              ? "Text Trivia. "
+              : ""
+        }Category: ${getCategoryLabel(state.transition.next_category)}.`
+      );
+    }
+
+    const fullMessage = parts.join(" ");
+
+    const wordCount = fullMessage.trim().split(/\s+/).length;
+    const estimatedSeconds = wordCount / 2.3 + 1.5;
+
+    // Short custom-lobby gaps cannot accommodate
+    // the complete answer reveal.
+    const shortMessage = state.transition.final_question
+      ? Number.isFinite(personalScore)
+        ? `Game over. Your score is ${personalScore} points.`
+        : "Game over."
+      : state.transition.first_question
+        ? "Get ready."
+        : "Moving to the next question.";
+
+    const completionDriven =
+      state.transition.speech_completion === true;
+
+    const message = completionDriven ||
+      estimatedSeconds <= remaining
+      ? fullMessage
+      : shortMessage;
+
+    const generation =
+      ++announcementGenerationRef.current;
+
+    const reportCompletion = () => {
+      if (
+        generation !== announcementGenerationRef.current
+      ) return;
+
+      if (completionDriven) {
+        state.socket.emit("spokenfeedbackcomplete", {
+          auth: authtokenRef.current,
+          gamecode: state.lobby,
+          transition_id: transitionId
+        });
+      }
+    };
+
+    // Give AnswerBox time to suspend its ASR processing.
+    announcementStartRef.current = setTimeout(() => {
+      announcementStartRef.current = null;
+
+      const utterance = new SpeechSynthesisUtterance(message);
+
+      utterance.lang = "en-US";
+      utterance.rate = 1.05;
+      utterance.pitch = 1;
+      utterance.volume = 0.85;
+
+      utterance.onend = () => {
+        if (
+          generation !== announcementGenerationRef.current
+        ) return;
+
+        if (announcementTimerRef.current !== null) {
+          clearTimeout(announcementTimerRef.current);
+          announcementTimerRef.current = null;
+        }
+
+        reportCompletion();
+      };
+
+      window.speechSynthesis.speak(utterance);
+
+      // Reserve approximately one second of silence before
+      // the next question begins.
+      announcementTimerRef.current = setTimeout(() => {
+        announcementGenerationRef.current += 1;
+        window.speechSynthesis.cancel();
+        announcementTimerRef.current = null;
+      }, Math.max(0, remaining * 1000 - 1200));
+
+    }, 200);
+
+    return () => {
+      cancelAnnouncement();
+    };
+
+    // Run once per transition, not on every countdown update.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transitionId, announcementsEnabled]);
 
   // URLS
   const urls = useRecoilValue(URLS);
@@ -473,6 +863,10 @@ function Game() {
   const [answerText, setAnswerText] = useState("");
   const [lastSubmittedAnswer, setLastSubmittedAnswer] = useState("");
   const [lastAnswerCorrect, setLastAnswerCorrect] = useState(null);
+  const [
+    lastAnswerEvaluationFailed,
+    setLastAnswerEvaluationFailed
+  ] = useState(false);
   // True when this player's buzz expired before they sent anything.
   const [lastBuzzTimedOut, setLastBuzzTimedOut] = useState(false);
 
@@ -490,11 +884,9 @@ function Game() {
 
   // The reveal panel describes one question. Clear it when the next one starts, otherwise the
   // previous question's "Your answer" lingers through the whole of the next question.
-  useEffect(() => {
-    setLastSubmittedAnswer("");
-    setLastAnswerCorrect(null);
-    setLastBuzzTimedOut(false);
-  }, [state.question, state.round]);
+  // Answer feedback is cleared by hlsListener when
+  // the next question actually begins. Preserve it
+  // throughout the server-controlled transition.
 
   useEffect(() => {
     const buzzerListener = (data) => {
@@ -506,6 +898,25 @@ function Game() {
     };
 
     const gameStateListener = (data) => {
+      const transition = data[10];
+
+      if (
+        data[0] === false ||
+        (transition && !transition.first_question)
+      ) {
+        const target = currentRatingTargetRef.current;
+
+        if (target) {
+          currentRatingTargetRef.current = null;
+          setRatingTarget(target);
+        }
+      }
+
+      // Stop the previous question immediately during feedback.
+      if (data[10] || data[0] === false) {
+        blockQuestionPlayback();
+      }
+
       if (data[0] === false) {
         setGameScreen("postgame");
       }
@@ -524,6 +935,7 @@ function Game() {
         points: data[7],
         prevAnswers: data[8] || [],
         correctAnswer: data[9] || "",
+        transition: data[10] || null,
       });
     };
 
@@ -533,20 +945,66 @@ function Game() {
 
     const answeredIncorrectlyListener = (data) => {
       var video = document.getElementById("hls");
-      if (video && stateRef.current.questionTime > gameSettingsRef.current['post_buzz_time']) {
-        video.play();
+      if (
+        video &&
+        !questionPlaybackBlockedRef.current &&
+        !stateRef.current.transition &&
+        stateRef.current.questionTime >
+          gameSettingsRef.current['post_buzz_time']
+      ) {
+        video.play().catch(() => {});
       }
       if (isMine(data)) {
-        setLastAnswerCorrect(false);
-        if (data && data.timedOut) setLastBuzzTimedOut(true);
+
+        if (data && data.evaluationFailed === true) {
+          setLastAnswerCorrect(null);
+          setLastAnswerEvaluationFailed(true);
+          setLastBuzzTimedOut(false);
+        } else {
+          setLastAnswerEvaluationFailed(false);
+          setLastAnswerCorrect(false);
+          if (data && data.timedOut) setLastBuzzTimedOut(true);
+        }
+
       }
     };
 
     const answeredCorrectlyListener = (data) => {
-      if (isMine(data)) setLastAnswerCorrect(true);
+      if (isMine(data)) {
+        setLastAnswerEvaluationFailed(false);
+        setLastAnswerCorrect(true);
+        setLastBuzzTimedOut(false);
+      }
     };
 
     const hlsListener = (data) => {
+      // Clear the previous recording's rating target
+      // when a new question stream arrives.
+      setRatingTarget(null);
+      cancelAnnouncement();
+
+      currentRatingTargetRef.current = (
+        data.reader === "human" &&
+        typeof data.ratingToken === "string" &&
+        data.ratingToken &&
+        data.rid
+      ) ? {
+        streamId: data.rid,
+        ratingToken: data.ratingToken
+      } : null;
+
+
+
+      // Keep the old recording paused until HLS loads
+      // the recording for the new question.
+      const video = document.getElementById("hls");
+
+      if (video) {
+        delete video.dataset.rq1LoadedStreamId;
+        video.pause();
+      }
+
+      unblockQuestionPlayback();
       var div = document.getElementById("transcript-box");
       if (div) div.textContent = "";
       lastCueRef.current = "";
@@ -557,9 +1015,24 @@ function Game() {
       setClassifiable(data["classifiable"]);
       setShowText(data["show_text"] !== false);
       setReader(data["reader"] || null);
+
+      setQuestionModality(
+        ["audio", "text"].includes(data["modality"])
+          ? data["modality"]
+          : null
+      );
+
+      setQuestionTranscript(
+        typeof data["transcript"] === "string"
+          ? data["transcript"]
+          : ""
+      );
+      setQuestionCategory(data["category"] || null);
+      setQuestionDataset(data["dataset"] || null);
       setAnswerText("");
       setLastSubmittedAnswer("");
       setLastAnswerCorrect(null);
+      setLastAnswerEvaluationFailed(false);
       setLastBuzzTimedOut(false);
       totalTimeSetRef.current = false;
     };
@@ -569,8 +1042,11 @@ function Game() {
     };
 
     const hlsPlayListener = (data) => {
-      var video = document.getElementById("hls");
-      if (video) video.play();
+      const video = document.getElementById("hls");
+
+      if (video && !questionPlaybackBlockedRef.current) {
+        video.play().catch(() => {});
+      }
     };
 
     // Socket.IO reconnects on its own after any blip (backgrounded tab, network hiccup, laptop
@@ -612,12 +1088,29 @@ function Game() {
   useEffect(() => {
     const video = document.getElementById("hls");
     if (!video) return;
-    const onPlay = () => { navigator.mediaSession.playbackState = "playing"; };
-    const onPause = () => { navigator.mediaSession.playbackState = "paused"; };
+    const onPlay = () => {
+      if (questionPlaybackBlockedRef.current) {
+        video.muted = true;
+        video.pause();
+        return;
+      }
+
+      if (navigator.mediaSession) {
+        navigator.mediaSession.playbackState = "playing";
+      }
+    };
+
+    const onPause = () => {
+      if (navigator.mediaSession) {
+        navigator.mediaSession.playbackState = "paused";
+      }
+    };
     video.addEventListener("play", onPlay);
+    video.addEventListener("playing", onPlay);
     video.addEventListener("pause", onPause);
     return () => {
       video.removeEventListener("play", onPlay);
+      video.removeEventListener("playing", onPlay);
       video.removeEventListener("pause", onPause);
     };
   }, []);
@@ -635,8 +1128,7 @@ function Game() {
   }, [username, state, prevState.points]);
 
   // const [hls, isParsed] =
-  useQuestion({
-    onCue: () => {},  // cue display handled by the addtrack effect below
+  useTrackedQuestion({
     backend_url: urls["HLS"] + "/hls",
     recording_id: rid,
     token: token,
@@ -686,23 +1178,192 @@ function Game() {
     return () => video.textTracks.removeEventListener("addtrack", onAddTrack);
   }, []);
 
-  function buzz() {
+  function buzz(playback = null) {
+    if (stateRef.current.transition) return;
+
     state.socket.emit("buzz", {
       auth: authtoken,
+      playback: playback ? {
+        ...playback,
+        streamId: rid || null,
+        round: stateRef.current.round,
+        question: stateRef.current.question,
+      } : null,
     });
   }
 
-  // alternatives: the speech recognizer's n-best transcripts of a spoken answer, [{text, conf}]
-  // (empty for a typed one). The server's judge weighs them; see quizzr-server/dan_judge.py.
-  function answer(txt, alternatives) {
+  function answer(txt, asrMetadata = null) {
     // console.log("answered",txt);
     setLastSubmittedAnswer(txt);
-    state.socket.emit("answer", {
+
+    const payload = {
       auth: authtoken,
       answer: txt,
-      alternatives: Array.isArray(alternatives) ? alternatives.slice(0, 6) : [],
-    });
+    };
+
+    if (
+      asrMetadata &&
+      typeof asrMetadata.rawASRTranscript === "string" &&
+      ["web_speech", "local_whisper"].includes(asrMetadata.asrSource)
+    ) {
+      payload.rawASRTranscript = asrMetadata.rawASRTranscript;
+      payload.asrSource = asrMetadata.asrSource;
+    }
+
+    state.socket.emit("answer", payload);
   }
+
+  function leavePostgame() {
+    stopSystemSpeech();
+
+    state.socket.emit("leavelobby", {
+      auth: authtoken
+    });
+
+    setPostgameVoiceAllowed(false);
+    setPlayScreen("home");
+    setScreen(3);
+  }
+
+  function replayGame(autoStart) {
+    requestReplay(gameSettings, autoStart);
+    leavePostgame();
+  }
+
+  function announcePostgameHelp() {
+    speakSystemMessage(
+      "Your game is complete. " +
+      "Say play again to start another Quick Play game, " +
+      "change category or change mode to customize your next game, " +
+      "my score to hear your final score, " +
+      "or back to home to return to the play menu."
+    );
+  }
+
+  function announcePostgameScore() {
+    if (Number.isFinite(personalScore)) {
+      speakSystemMessage(
+        `Your final score is ${personalScore} points.`
+      );
+    } else {
+      speakSystemMessage(
+        "Your final score is not available."
+      );
+    }
+  }
+
+  useEffect(() => {
+    const finished = gameScreen === "postgame";
+
+    setPostgameVoiceAllowed(finished);
+
+    let instructionTimer = null;
+    let voiceNavigationEnabled = false;
+
+    try {
+      voiceNavigationEnabled =
+        window.localStorage.getItem(
+          "earudite_voice_nav_enabled"
+        ) === "1";
+    } catch (e) {
+      // Do not assume microphone permission.
+    }
+
+    if (
+      finished &&
+      announcementsEnabled &&
+      voiceNavigationEnabled
+    ) {
+      instructionTimer = setTimeout(() => {
+        speakSystemMessage(
+          "You can say play again to start another game, " +
+          "change category or change mode to customize your next game, " +
+          "my score to hear your final score, " +
+          "or back to home to return to the play menu."
+        );
+      }, 800);
+    }
+
+    return () => {
+      clearTimeout(instructionTimer);
+
+      setPostgameVoiceAllowed(false);
+
+      if (finished) stopSystemSpeech();
+    };
+
+    // Announce instructions once when entering postgame.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gameScreen]);
+
+  useVoiceCommands(
+    "game.postgame",
+    gameScreen === "postgame"
+      ? [
+          {
+            id: "postgame.replay",
+            label: "Play again",
+            phrases: [
+              "play again",
+              "another game",
+              "replay",
+              "new game"
+            ],
+            run: () => replayGame(true)
+          },
+          {
+            id: "postgame.configure",
+            label: "Change game settings",
+            phrases: [
+              "change category",
+              "change mode",
+              "change trivia mode",
+              "change audio category",
+              "change text category",
+              "change format",
+              "change question format",
+              "change game settings",
+              "different category"
+            ],
+            run: () => replayGame(false)
+          },
+          {
+            id: "postgame.score",
+            label: "My score",
+            phrases: [
+              "my score",
+              "final score",
+              "repeat score",
+              "what is my score"
+            ],
+            run: announcePostgameScore
+          },
+          {
+            id: "postgame.home",
+            label: "Back to home",
+            phrases: [
+              "back to home",
+              "go home",
+              "back to play",
+              "return to play",
+              "exit game"
+            ],
+            run: leavePostgame
+          },
+          {
+            id: "postgame.help",
+            label: "Postgame help",
+            phrases: [
+              "help",
+              "what can i say",
+              "list commands",
+              "voice help"
+            ],
+            run: announcePostgameHelp
+          }
+        ]
+      : []
+  );
 
   if (gameScreen === "ingame") {
     return (
@@ -715,7 +1376,14 @@ function Game() {
             </div>
           </div>
 
-          <GameRatePopup state={state} finished={false} rateRecording={endedReader === "human"}/>
+          {state.transition &&
+            !state.transition.first_question &&
+            ratingTarget && (
+              <GameRatePopup
+                key={ratingTarget.streamId}
+                target={ratingTarget}
+              />
+          )}
 
           <div class="game1-big-white-panel">
             <div class="game1-content-wrapper">
@@ -725,25 +1393,19 @@ function Game() {
                     R: {state.round} / Q: {state.question}
                   </div>
 
-                  {state.gapTime < gameSettings.gap_time && (
-                    <div class="game-header-time">
-                      <div class="game-header-time-sep">{state.gapTime}s</div>
-                      <div style={{ width: "21rem" }}>
-                        <StackedProgressBar
-                          barData={[{ width: 100 }]}
-                          progressData={[
-                            Math.round(
-                              (state.gapTime / gameSettings.gap_time) *
-                                100
-                            ),
-                          ]}
-                          striped={true}
-                          // animated={true}
-                        ></StackedProgressBar>
-                      </div>
+                  {state.transition && (
+                    <div className="game-header-time">
+                      <span style={{
+                        color: "#6287f7",
+                        fontWeight: 600,
+                        fontSize: "0.95rem"
+                      }}>
+                        Between questions
+                      </span>
                     </div>
                   )}
-                  {state.gapTime >= gameSettings.gap_time && (
+
+                  {!state.transition && (
                     <div class="game-header-time">
                       <div class="game-header-time-sep">
                         {state.questionTime}s
@@ -782,9 +1444,34 @@ function Game() {
                   )}
                 </div>
 
+                {questionCategory && !state.transition && (
+                  <div style={{
+                    margin: "10px 0",
+                    padding: "10px 14px",
+                    backgroundColor: "#eef2ff",
+                    borderLeft: "4px solid #6287f7",
+                    borderRadius: "6px",
+                    color: "#344675",
+                    fontSize: "14px",
+                    lineHeight: 1.5
+                  }}>
+                    <span style={{ fontWeight: 600 }}>
+                      {questionModality === "audio"
+                        ? "Audio Trivia"
+                        : questionModality === "text"
+                          ? "Text Trivia"
+                          : "Category"}
+                      :
+                    </span>{" "}
+                    {questionDataset === "jeopardy"
+                      ? questionCategory
+                      : getCategoryLabel(questionCategory)}
+                  </div>
+                )}
+
                 {/* Read-aloud modes: the cues still land in #transcript-box (so the prompt is there to
                     reveal once the question ends), it is just not shown while the question runs. */}
-                {!showText && !state.correctAnswer && (
+                {!state.transition && !showText && !state.correctAnswer && (
                   <div className="game-transcriptbox game-readaloud-note">
                     <VolumeUpIcon style={{ verticalAlign: "middle", marginRight: "0.4rem" }} />
                     Listen: this question is read aloud
@@ -792,10 +1479,36 @@ function Game() {
                     , then the clip plays.
                   </div>
                 )}
+                {questionModality && !state.transition && (
+                  <div
+                    className={
+                      "game-transcriptbox " +
+                      (state.buzzer !== "" ? "game-buzzedin-blur" : "")
+                    }
+                    style={{
+                      whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      height: "auto",
+                      maxHeight: "35vh",
+                      overflowY: "auto",
+                      flexShrink: 0,
+                      lineHeight: 1.6
+                    }}
+                  >
+                    {questionTranscript}
+                  </div>
+                )}
+
                 <div
                   class="game-transcriptbox"
                   id="transcript-box"
-                  style={!showText && !state.correctAnswer ? { display: "none" } : undefined}
+                  style={
+                    questionModality ||
+                    state.transition ||
+                    (!showText && !state.correctAnswer)
+                      ? { display: "none" }
+                      : undefined
+                  }
                   className={
                     "game-transcriptbox " +
                     (state.buzzer !== "" ? "game-buzzedin-blur" : "")
@@ -809,8 +1522,25 @@ function Game() {
                     to answer, so the reveal appears every time the countdown ends — including for
                     players who never buzzed. "Your answer" is the only part that depends on having
                     submitted something. */}
-                {(state.correctAnswer || lastSubmittedAnswer || lastBuzzTimedOut) && (
+                {(
+                  state.correctAnswer ||
+                  lastSubmittedAnswer ||
+                  lastBuzzTimedOut ||
+                  lastAnswerEvaluationFailed
+                ) && (
                   <div className="game-submitted-answer-panel">
+                    {lastAnswerEvaluationFailed && (
+                      <div
+                        className="game-submitted-answer-row"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <span className="game-submitted-answer-text">
+                          Answer could not be evaluated.
+                          No points were deducted.
+                        </span>
+                      </div>
+                    )}
                     {lastBuzzTimedOut && !lastSubmittedAnswer && (
                       <div className="game-submitted-answer-row">
                         <span className="game-submitted-answer-label">Your answer:</span>
@@ -826,9 +1556,10 @@ function Game() {
                         {lastAnswerCorrect === true && (
                           <CheckIcon style={{ color: "#2e9d3a" }} />
                         )}
-                        {lastAnswerCorrect === false && (
-                          <CloseIcon style={{ color: "#d64545" }} />
-                        )}
+                        {lastAnswerCorrect === false &&
+                          !lastAnswerEvaluationFailed && (
+                            <CloseIcon style={{ color: "#d64545" }} />
+                          )}
                       </div>
                     )}
                     {(() => {
@@ -848,9 +1579,76 @@ function Game() {
                   </div>
                 )}
 
-                <div class="game-menubox">
+                {!Array.isArray(state.points) &&
+                  Object.keys(state.points || {}).length === 1 &&
+                  Object.prototype.hasOwnProperty.call(
+                    state.points || {}, username
+                  ) &&
+                  lastAnswerCorrect !== null &&
+                  !lastAnswerEvaluationFailed &&
+                  !lastBuzzTimedOut &&
+                  !state.buzzer &&
+                  !state.transition?.final_question &&
+                  !state.transition?.first_question && (
+                    <div style={{
+                      display: "flex",
+                      justifyContent: "center",
+                      margin: "12px 0"
+                    }}>
+                      <button
+                        type="button"
+                        style={{
+                          padding: "10px 24px",
+                          borderRadius: "8px",
+                          cursor: "pointer",
+                          fontWeight: 600
+                        }}
+                        onClick={() => {
+                          state.socket.emit("next_question", {
+                            auth: authtoken,
+                            round: state.round,
+                            question: state.question,
+                            inTransition: !!state.transition
+                          });
+                        }}
+                      >
+                        Next Question →
+                      </button>
+                    </div>
+                )}
+
+                {state.transition && (
+                  <>
+                    <QuestionTransition
+                      transition={state.transition}
+                      finalScore={personalScore}
+                    />
+
+                    {"speechSynthesis" in window && (
+                      <div className="game-announcement-preference">
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={announcementsEnabled}
+                            onChange={toggleAnnouncements}
+                          />
+                          Spoken game feedback
+                        </label>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div
+                  className="game-menubox"
+                  style={state.transition
+                    ? { display: "none" }
+                    : undefined}
+                >
                   <AnswerBox
+                    retryAuth={authtoken}
                     buzz={buzz}
+                    transitionActive={!!state.transition}
                     buzzer={state.buzzer}
                     submit={answer}
                     questionTime={state.questionTime}
@@ -885,7 +1683,10 @@ function Game() {
 
       return (
         <div class="big-white-panel-wrapper">
-          <GameRatePopup state={state} finished={true} rateRecording={endedReader === "human"}/>
+          <GameRatePopup
+            key={ratingTarget?.streamId || "no-rating"}
+            target={ratingTarget}
+          />
           <div class="big-white-panel">
             <div class="game-postgame-content-wrapper">
               <div class="game-postgame-standings-title">Final Standings</div>
@@ -926,7 +1727,10 @@ function Game() {
 
       return (
         <div class="big-white-panel-wrapper">
-          <GameRatePopup state={state} finished={true} rateRecording={endedReader === "human"}/>
+          <GameRatePopup
+            key={ratingTarget?.streamId || "no-rating"}
+            target={ratingTarget}
+          />
           <div class="big-white-panel">
             <div class="game-postgame-content-wrapper">
               <div class="game-postgame-standings-title">Final Standings</div>

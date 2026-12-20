@@ -24,7 +24,7 @@ import vtt_conversion
 from tpm import QuizzrTPM
 
 
-BATCH_SUBMISSION_REGEX = re.compile(r"(.+)b\d$")
+BATCH_SUBMISSION_REGEX = re.compile(r"(.+)b\d+$")
 PUNC_REGEX = re.compile(r"[.?!,;:\"\-]")
 WHITESPACE_REGEX = re.compile(r"\s+")
 
@@ -83,6 +83,27 @@ class QuizzrWatcher:
                             if os.path.exists(sub_path):
                                 # FIXME: Will raise FileExistsError on Windows
                                 os.rename(sub_path, error_path)
+                    failed_batches = set()
+
+                    for submission in queued_submissions:
+                        match = re.fullmatch(r"(.+)_b\d+", submission)
+                        if match:
+                            failed_batches.add(match.group(1))
+
+                    for base_name in failed_batches:
+                        marker_name = base_name + "_batch.ready"
+
+                        marker_path = os.path.join(
+                            self.watch_dir, marker_name
+                        )
+
+                        error_marker = os.path.join(
+                            self.error_dir, marker_name
+                        )
+
+                        if os.path.exists(marker_path):
+                            os.replace(marker_path, error_marker)
+
                     try:
                         self.queue.put((queued_submissions, e))
                     except Full:
@@ -110,13 +131,59 @@ class QuizzrWatcher:
         :param size_limit: The maximum number of submission names allowable
         :return: A set of submission names
         """
-        found_files = os.listdir(directory)
+        import json
+
+        found_files = set(os.listdir(directory))
+
+        complete = {
+            name[:-4]
+            for name in found_files
+            if name.endswith(".wav")
+            and name[:-4] + ".json" in found_files
+        }
+
+        groups = []
+
+        # Standalone recordings require both files.
+        for name in sorted(complete):
+            if not re.fullmatch(r"(.+)b\d+", name):
+                groups.append([name])
+
+        # Batch recordings require a published readiness marker.
+        for marker in sorted(found_files):
+            if not marker.endswith("_batch.ready"):
+                continue
+
+            marker_path = os.path.join(directory, marker)
+
+            try:
+                with open(marker_path) as marker_file:
+                    expected = json.load(marker_file)
+            except (OSError, ValueError):
+                continue
+
+            if not isinstance(expected, list) or not expected:
+                continue
+
+            if not all(isinstance(name, str) for name in expected):
+                continue
+
+            if len(set(expected)) != len(expected):
+                continue
+
+            if all(name in complete for name in expected):
+                groups.append(expected)
+
         queued_submissions = set()
-        for i, found_file in enumerate(found_files):
-            if size_limit and i > size_limit:
-                break
-            submission_name = os.path.splitext(found_file)[0]
-            queued_submissions.add(submission_name)
+
+        for group in groups:
+            if size_limit and queued_submissions:
+                if len(queued_submissions) + len(group) > size_limit:
+                    continue
+
+            # Never split a batch because of the queue size limit.
+            queued_submissions.update(group)
+
         return queued_submissions
 
 
@@ -210,6 +277,22 @@ class QuizzrProcessorHead:
             self.logger.info(f"Removing submission with name '{submission}'")
             delete_submission(self.rec_directory, submission, self.submission_file_types)
 
+        completed_batches = set()
+
+        for submission in results:
+            match = re.fullmatch(r"(.+)_b\d+", submission)
+            if match:
+                completed_batches.add(match.group(1))
+
+        for base_name in completed_batches:
+            marker = os.path.join(
+                self.rec_directory,
+                base_name + "_batch.ready"
+            )
+
+            if os.path.exists(marker):
+                os.remove(marker)
+
         return summary
 
 
@@ -269,12 +352,6 @@ class QuizzrProcessor:
                                 final_results[batch_item] = {"case": "err", "err": result["err"]}
                             else:
                                 final_results[batch_item] = {"case": "rejected", "reason": "error_in_batch"}
-                        elif result["accuracy"] < self.config["minAccuracy"]:
-                            final_results[batch_item] = {
-                                "case": "rejected",
-                                "accuracy": result["accuracy"],
-                                "metadata": sub2meta[batch_item]
-                            }
                         else:
                             final_results[batch_item] = {
                                 "case": "accepted",
@@ -285,14 +362,12 @@ class QuizzrProcessor:
                             }
                             final_results[batch_item]["metadata"]["duration"] = self.get_duration(batch_item)
                 else:
+                    # Single-sentence submissions also require a batch ID.
+                    sub2meta[submission]["batchUUID"] = str(uuid4())
+                    sub2meta[submission].setdefault("tokenizationId", 0)
+
                     if "err" in result:
                         final_results[submission] = {"case": "err", "err": result["err"]}
-                    elif result["accuracy"] < self.config["minAccuracy"]:
-                        final_results[submission] = {
-                            "case": "rejected",
-                            "accuracy": result["accuracy"],
-                            "metadata": sub2meta[submission]
-                        }
                     else:
                         final_results[submission] = {
                             "case": "accepted",
@@ -428,11 +503,51 @@ class QuizzrProcessor:
         else:
             query["sentenceId"] = sid
 
-        self.logger.debug("Finding question in UnrecordedQuestions...")
-        question = self.unrec_questions.find_one(query, {"transcript": 1, "tokenizations": 1})
-        if question is None:
-            self.logger.debug("Question not found in UnrecordedQuestions. Searching in RecordedQuestions...")
-            question = self.rec_questions.find_one(query, {"transcript": 1, "tokenizations": 1})
+        from jeopardy_question_bank import (
+            is_jeopardy_question_id
+        )
+
+        if is_jeopardy_question_id(qid):
+
+            from jeopardy_recording import get_recording_question
+
+            self.logger.debug(
+                "Retrieving canonical Jeopardy recording reference..."
+            )
+
+            question = get_recording_question(qid)
+
+            if question is None:
+                self.logger.warning(
+                    "Jeopardy question is not authorized for recording"
+                )
+                return {"err": "recording_not_authorized"}
+
+            if sid is not None:
+                return {"err": "invalid_sentence_id"}
+
+            tokenization_id = metadata.get("tokenizationId", 0)
+
+            if type(tokenization_id) is not int or tokenization_id != 0:
+                return {"err": "invalid_tokenization_id"}
+
+            metadata["tokenizationId"] = 0
+
+        else:
+
+            self.logger.debug("Finding question in UnrecordedQuestions...")
+            question = self.unrec_questions.find_one(
+                query, {"transcript": 1, "tokenizations": 1}
+            )
+
+            if question is None:
+                self.logger.debug(
+                    "Question not found in UnrecordedQuestions. "
+                    "Searching in RecordedQuestions..."
+                )
+                question = self.rec_questions.find_one(
+                    query, {"transcript": 1, "tokenizations": 1}
+                )
 
         if question is None:
             self.logger.error("Question not found. Skipping submission")
@@ -456,15 +571,65 @@ class QuizzrProcessor:
 
         self.logger.debug(f"r_transcript = {r_transcript!r}")
 
+        # Human reviewers determine recording quality.
+        # Only perform technical validation and generate provisional captions.
+        transcript_words = r_transcript.split()
+        num_words = len(transcript_words)
+
+        if not num_words:
+            return {"err": "empty_reference_transcript"}
+
         try:
-            aligned_words, num_words, vtt = func_timeout(self.config["timeout"], self.get_accuracy_and_vtt,
-                                                         args=(wav_file_path, r_transcript))
-        except FunctionTimedOut:
-            self.logger.warning("Forced alignment timed out. Skipping")
-            return {"err": "timed_out"}
-        except RuntimeError as e:
-            self.logger.error(f"Encountered RuntimeError: {e}. Aborting")
-            return {"err": "runtime_error", "extra": str(e)}
+            duration = self.get_duration_from_path(wav_file_path)
+            if not (0 < duration < float("inf")):
+                return {"err": "invalid_audio_duration"}
+        except Exception as e:
+            self.logger.warning(f"Invalid audio: {e}")
+            return {"err": "invalid_audio"}
+
+        per_word = duration / num_words
+        vtt = "WEBVTT Kind: captions; Language: en"
+
+        for i, word in enumerate(transcript_words):
+            start = vtt_conversion.seconds_to_vtt_timestamp(i * per_word)
+            end = vtt_conversion.seconds_to_vtt_timestamp((i + 1) * per_word)
+            vtt += f"\n\n{start} --> {end}\n<v Speaker 0>{word}"
+
+        # Compatibility placeholder, not measured alignment accuracy.
+        aligned_words = 0
+        metadata["alignmentStatus"] = "not_evaluated"
+        metadata["vttStatus"] = "estimated"
+
+        # Optional forced alignment for subtitle synchronization.
+        # Alignment never determines manual review eligibility.
+        if forced_alignment.gentle is not None:
+            from func_timeout import FunctionTimedOut
+
+            try:
+                actual_aligned, actual_total, actual_vtt = func_timeout(
+                    self.config["timeout"],
+                    self.get_accuracy_and_vtt,
+                    args=(wav_file_path, r_transcript)
+                )
+
+                if actual_total > 0:
+                    aligned_words = actual_aligned
+                    num_words = actual_total
+
+                    metadata["alignmentStatus"] = "completed"
+                    metadata["alignmentAccuracy"] = (
+                        actual_aligned / actual_total
+                    )
+
+                    if actual_aligned > 0 and actual_vtt:
+                        vtt = actual_vtt
+                        metadata["vttStatus"] = "forced_alignment"
+
+            except (FunctionTimedOut, Exception) as e:
+                self.logger.warning(
+                    f"Optional alignment failed: {type(e).__name__}"
+                )
+                metadata["alignmentStatus"] = "failed"
 
         # Get WER, MER, and WIL from an automatic speech recognizer
         # FIXME: PyTorch has issues when working with CUDA and forked processes at the same time
@@ -609,8 +774,18 @@ class QuizzrProcessor:
         standalone submissions are left as single strings
         """
 
-        sorted_submissions = submissions.copy()
-        sorted_submissions.sort()
+        def submission_sort_key(name):
+            match = re.fullmatch(r"(.+)b(\d+)", name)
+
+            if match:
+                return (match.group(1), int(match.group(2)))
+
+            return (name, -1)
+
+        sorted_submissions = sorted(
+            submissions,
+            key=submission_sort_key
+        )
         bundle_list = []
         next_bundle = []
         prev_token = None

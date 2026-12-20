@@ -13,8 +13,12 @@ import axios from 'axios';
 // PAGES
 import Home from './Home.jsx';
 import Profile from './Profile.jsx';
+import RecordingReviews from './RecordingReviews.jsx';
+import AssignmentTurnedInIcon from '@material-ui/icons/AssignmentTurnedIn';
 import Shop from './Shop.jsx';
 import Play from './Play.jsx';
+import Leaderboards from './Leaderboards.jsx';
+import EmojiEventsIcon from '@material-ui/icons/EmojiEvents';
 import CreateAccount from './CreateAccount.jsx';
 import ModelPreferences from './ModelPreferences.jsx';
 
@@ -197,6 +201,7 @@ function AccountBar(props) {
 // the sidenav
 function Sidenav(props) {
     const MainColor = "#6287F7";
+    const profile = useRecoilValue(PROFILE);
 
     const interface_name = useRecoilValue(INTERFACE_NAME);
 
@@ -207,7 +212,35 @@ function Sidenav(props) {
             <div class="sidenav-tabs-wrapper">
                 <SidenavItem label="Home" icon={<HomeIcon style={{color: MainColor}}/>} setScreen={() => {props.setScreen(2); document.location.hash = "home";}} textColor={MainColor}/>
                 <SidenavItem label="Play" icon={<SportsEsportsIcon style={{color: MainColor}}/>} setScreen={() => {props.setScreen(3); document.location.hash = "play";}} textColor={MainColor}/>
-                <SidenavItem label="Record" icon={<MicIcon style={{color: MainColor}}/>} setScreen={() => {props.setScreen(4); document.location.hash = "record";}} textColor={MainColor}/>
+                <SidenavItem label="Record" icon={<MicIcon style={{color: MainColor}}/>} setScreen={() => {
+                    props.setScreen(4);
+                    document.location.hash = "record";
+                    window.dispatchEvent(
+                        new Event("earudite:record-home")
+                    );
+                }} textColor={MainColor}/>
+
+                <SidenavItem
+                    label="Leaderboards"
+                    icon={<EmojiEventsIcon style={{color: MainColor}}/>}
+                    setScreen={() => {
+                        props.setScreen(5);
+                        document.location.hash = "leaderboards";
+                    }}
+                    textColor={MainColor}
+                />
+
+                {profile?.permLevel === "admin" && (
+                    <SidenavItem
+                        label="Review Recordings"
+                        icon={<AssignmentTurnedInIcon style={{color: MainColor}}/>}
+                        setScreen={() => {
+                            props.setScreen(11);
+                            document.location.hash = "recording-reviews";
+                        }}
+                        textColor={MainColor}
+                    />
+                )}
             </div>
             <AccountBar/>
         </div>
@@ -222,7 +255,15 @@ function SidenavPage(props) {
             <div class="big-white-panel">
                 <div class="content-wrapper">
                     <Sidenav setScreen={setScreen}/>
-                    <div class="page-body-wrapper">
+                    <div className={
+                        "page-body-wrapper" +
+                        (props.leaderboardPage
+                            ? " leaderboard-page-body"
+                            : "") +
+                        (props.recordPage
+                            ? " record-page-body"
+                            : "")
+                    }>
                         <PageHeader title={props.title} caption={props.caption}/>
                         <div class="page-body-content-wrapper">
                             {props.children}
@@ -348,6 +389,8 @@ function BigWhitePanel() {
                 setPlayScreen("home");
             } else if (windowhash === "settings" || windowhash === "model-preferences") {
                 setScreen(10);
+            } else if (windowhash === "recording-reviews") {
+                setScreen(11);
             } else if (windowhash === "tutorial") {
                 setScreen(8);
             } else {
@@ -493,6 +536,16 @@ function BigWhitePanel() {
             </div>
         );
     } 
+    else if(screen === 11) { // administrator recording review
+        return (
+            <SidenavPage
+                title="Review Recordings"
+                caption="Manually inspect submitted question recordings."
+            >
+                <RecordingReviews/>
+            </SidenavPage>
+        );
+    }
     else if(screen === 1) { // profile
         return (
             <SidenavPage title="Profile" caption="Track your statistics, match history, recordings, and rating!">
@@ -500,7 +553,20 @@ function BigWhitePanel() {
             </SidenavPage>
         );
     }
-    else if(screen === 3 || screen === 5) { // select gamemode / lobby / leaderboards (a Play tab)
+    else if(screen === 5) { // dedicated leaderboard page
+        return (
+            <SidenavPage
+                title="Leaderboards"
+                caption="Track your contributions and rankings."
+                leaderboardPage={true}
+            >
+                <div className="play-leaderboards-wrapper">
+                    <Leaderboards/>
+                </div>
+            </SidenavPage>
+        );
+    }
+    else if(screen === 3) { // select gamemode / lobby
         const playCaption = "Play with friends, solo, or compete on the ladder!";
         if(screen === 3 && playScreen === 'casualsolo'){
             return (
@@ -517,13 +583,17 @@ function BigWhitePanel() {
         } else {
             return (
                 <SidenavPage title="Play" caption={playCaption}>
-                    <Play tab={screen === 5 ? "leaderboards" : "games"}/>
+                    <Play/>
                 </SidenavPage>
             );
         }
     } else if(screen === 4) { // Shop
         return (
-            <SidenavPage title="Record" caption="Record questions for other users to play!">
+            <SidenavPage
+                title="Record"
+                caption="Record questions for other users to play!"
+                recordPage={true}
+            >
                 <Shop/>
             </SidenavPage>
         );

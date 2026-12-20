@@ -374,3 +374,335 @@
     box-sizing: border-box;
     margin-bottom: 1rem;
 }
+
+/* Modality-aware recording selection */
+
+.shop-recording-mode-section {
+    width: 100%;
+    flex-shrink: 0;
+    margin-bottom: 1rem;
+}
+
+.shop-recording-mode-heading {
+    font-size: 1.2rem;
+    font-weight: 700;
+    text-align: center;
+    margin: 0.5rem 0 1rem;
+}
+
+.shop-recording-mode-options {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+    margin-bottom: 1.25rem;
+}
+
+.shop-recording-mode-option {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 100px;
+    padding: 1rem;
+    border: 2px solid #d9e2f5;
+    border-radius: 0.75rem;
+    background: white;
+    color: #334155;
+    cursor: pointer;
+    font-family: inherit;
+}
+
+.shop-recording-mode-option.selected {
+    border-color: #6287F7;
+    background: #EFF2FC;
+    color: #315dc5;
+}
+
+.shop-recording-mode-option strong {
+    font-size: 1.05rem;
+}
+
+.shop-recording-mode-option span {
+    font-size: 0.85rem;
+    line-height: 1.4;
+}
+
+.shop-recording-selection-summary {
+    margin: 0.5rem 0;
+    color: #475569;
+    text-align: center;
+    font-size: 0.9rem;
+}
+
+.shop-recording-candidate-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    width: 100%;
+    flex-grow: 1;
+}
+
+.shop-recording-candidate-grid
+.shop-selectingtranscript-transcript-wrapper {
+    min-height: 210px;
+}
+
+.shop-recording-candidate-grid
+.shop-selectingtranscript-transcript-body {
+    min-height: 130px;
+    max-height: 250px;
+}
+
+.shop-recording-candidate-grid
+.shop-selectingtranscript-transcript-footer {
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.shop-recording-candidate-grid
+.shop-selectingtranscript-record-btn {
+    flex-shrink: 0;
+}
+
+.shop-earn-selector-wrapper {
+    min-height: 130px;
+}
+
+@media (max-width: 650px) {
+    .shop-recording-mode-options,
+    .shop-recording-candidate-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .shop-earn-wrapper {
+        flex-direction: column;
+        gap: 0.75rem;
+    }
+
+    .shop-earn-wrapper > * {
+        margin-left: 0;
+    }
+
+    .shop-category-picker-wrapper {
+        flex-wrap: wrap;
+        gap: 0.5rem;
+    }
+}
+
+
+.shop-draft-notice {
+    margin: 1rem;
+    padding: 1.25rem;
+    background: #eff2fc;
+    border: 1px solid #d9e2f5;
+    border-radius: 12px;
+    text-align: center;
+    box-sizing: border-box;
+}
+
+.shop-draft-notice h2,
+.shop-draft-notice h3 {
+    margin: 0 0 0.75rem;
+    color: #26334d;
+}
+
+.shop-draft-notice p {
+    margin: 0.75rem 0;
+    line-height: 1.5;
+    color: #52627a;
+}
+
+.shop-draft-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem;
+    margin-top: 1rem;
+}
+
+.shop-draft-button {
+    font-family: inherit;
+    font-size: 0.95rem;
+    font-weight: 600;
+    padding: 0.75rem 1.25rem;
+    border: 1px solid #d9e2f5;
+    border-radius: 8px;
+    color: #334155;
+    background: white;
+    cursor: pointer;
+}
+
+.shop-draft-button.primary {
+    color: white;
+    background: #6287f7;
+    border-color: #6287f7;
+}
+
+.shop-draft-button.danger {
+    color: #b24545;
+}
+
+.shop-draft-button:focus-visible {
+    outline: 3px solid #9bb4ff;
+    outline-offset: 2px;
+}
+
+.shop-draft-retry {
+    width: min(90%, 36rem);
+    align-self: center;
+    margin: 2rem auto;
+}
+
+
+/* Preserve the recording menu content when scrolling. */
+
+.shop-home-content > * {
+    flex-shrink: 0;
+}
+
+.shop-home-content > .recording-progress-panel {
+    width: 100%;
+}
+
+.shop-home-content > .shop-earn-wrapper {
+    flex: 0 0 auto;
+    padding-bottom: 0.5rem;
+}
+
+
+/* Compact recording menu */
+
+.shop-home-content {
+    padding: 0.65rem 1rem;
+}
+
+.shop-home-content > .recording-progress-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.35rem 0.75rem;
+    margin: 0.25rem 0 0.65rem;
+    padding: 0.65rem 0.85rem;
+}
+
+.shop-home-content .recording-progress-panel h3 {
+    margin: 0;
+}
+
+.shop-home-content .recording-progress-remaining {
+    margin: 0;
+    font-size: 1.05rem;
+    text-align: right;
+}
+
+.shop-home-content .recording-progress-stats {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.3rem 1rem;
+}
+
+.shop-home-content .recording-progress-stats div {
+    flex-direction: row;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.shop-home-content .recording-progress-stats strong {
+    font-size: 1rem;
+}
+
+.shop-home-content .recording-progress-note,
+.shop-home-content .recording-progress-status {
+    grid-column: 1 / -1;
+    margin: 0;
+    font-size: 0.75rem;
+    line-height: 1.4;
+}
+
+.shop-home-content .shop-recording-mode-section {
+    margin-bottom: 0.5rem;
+}
+
+.shop-home-content .shop-recording-mode-heading {
+    font-size: 1.1rem;
+    margin: 0.3rem 0 0.55rem;
+}
+
+.shop-home-content .shop-recording-mode-options {
+    gap: 0.5rem;
+    margin-bottom: 0.65rem;
+}
+
+.shop-home-content .shop-recording-mode-options
+.shop-recording-mode-option {
+    min-height: 0;
+    padding: 0.55rem 0.75rem;
+    gap: 0.25rem;
+}
+
+.shop-home-content .shop-recording-mode-options
+.shop-recording-mode-option strong {
+    font-size: 0.95rem;
+}
+
+.shop-home-content .shop-recording-mode-options
+.shop-recording-mode-option span {
+    font-size: 0.8rem;
+}
+
+.shop-home-content .shop-category-picker-wrapper {
+    margin: 0.35rem 0;
+}
+
+.shop-home-content > .shop-earn-wrapper
+> .shop-recording-mode-option {
+    width: 100%;
+    min-height: 0;
+    padding: 0.65rem 1rem;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    background: #6287F7;
+    color: white;
+}
+
+@media (max-width: 640px) {
+    .shop-home-content > .recording-progress-panel {
+        grid-template-columns: 1fr;
+    }
+
+    .shop-home-content .recording-progress-remaining {
+        text-align: left;
+    }
+}
+
+
+/* Adaptive recording menu height */
+
+.shop-home-content > .shop-recording-mode-section {
+    display: flex;
+    flex-direction: column;
+    flex: 1 0 auto;
+}
+
+.shop-home-content .shop-recording-mode-options {
+    flex: 1 0 auto;
+    grid-auto-rows: minmax(min-content, 1fr);
+    gap: 0.75rem;
+    margin-bottom: 0.8rem;
+}
+
+.shop-home-content .shop-recording-mode-options
+.shop-recording-mode-option {
+    padding: 0.75rem;
+}
+
+.shop-home-content > .shop-earn-wrapper {
+    flex: 0 0 auto;
+    margin-top: 0.5rem;
+    padding-bottom: 0.5rem;
+}

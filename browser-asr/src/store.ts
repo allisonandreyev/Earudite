@@ -1,3 +1,4 @@
+// JEOPARDY_FRONTEND_FORMAT_V1
 import { atom } from "recoil";
 import socketIOClient from "socket.io-client";
 import { DEFAULT_ASR_MODEL_ID } from "./asrModels";
@@ -48,7 +49,7 @@ const LOBBY_CODE = atom({
 })
 
 
-const SOCKET_ENDPOINT = process.env.REACT_APP_PUBLIC_SOCKET_URL || 'http://127.0.0.1:4000';
+const SOCKET_ENDPOINT = process.env.REACT_APP_PUBLIC_SOCKET_URL || window.location.origin;
 const SOCKET_PATH = process.env.REACT_APP_PUBLIC_SOCKET_PATH || '/socket.io'
 const SOCKET = atom({
     key: 'SOCKET',
@@ -104,6 +105,13 @@ const GAMESETTINGS = atom({
         'questions_num': 10,
         'gap_time': 10,
         'post_buzz_time': 5,
+        'question_mode': 'audio_trivia',
+        'reader_mode': 'tts',
+        'question_format': 'any',
+        'question_category': 'any',
+        'audio_category': 'any',
+        'text_category': 'any',
+        'spoken_feedback': false,
         // tiebreaker
         // topics
     }

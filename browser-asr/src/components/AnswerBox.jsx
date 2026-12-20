@@ -6,7 +6,22 @@ import { useAlert } from "react-alert";
 import { ProgressBar } from "react-bootstrap";
 import * as localWhisper from "../asr/localWhisper";
 import { useSpeechRecognition } from "react-speech-recognition";
-import { claimMic, releaseMic, sessionHypotheses } from "../voice/micOwner";
+import {
+  ASR_RETRY_MESSAGE,
+  watchSpeechCaptureFailure
+} from "../voice/asrRecovery";
+import {
+  speakSystemMessage as speakRetryMessage
+} from "../voice/systemSpeech";
+import {
+  isMicSuspended as retryMicSuspended,
+  watchMicSuspension as watchRetryMic
+} from "../voice/micOwner";
+import {
+  claimMic,
+  releaseMic,
+  captureProcessedMicrophone
+} from "../voice/micOwner";
 import LegacyVoiceAnswering from "./LegacyVoiceAnswering.jsx";
 import "../pkg/StackedProgressBar.css";
 import "../styles/AnswerBox.css";
@@ -145,7 +160,7 @@ const BUZZ_COOLDOWN_MS = 2000;
 // would only invite false buzzes on question audio leaking through the speakers, since these are
 // ordinary English words.
 const WEB_SPEECH_BUZZ_TOKENS = new Set([
-  'buzz', 'buzzed', 'buzzer', 'buzzes', 'buzzing', 'buss',
+  'buzz', 'buzzed', 'buzzer', 'buzzes', 'buzzing', 'buss', 'bus',
 ]);
 // How long a sent buzz blocks another one while the server's reply is on its way. Cleared early
 // by the reply itself (buzzed / buzzrejected), so this only matters if the reply is lost.
@@ -282,6 +297,25 @@ function AnswerBox(props) {
   // refused by the server, with an error alert.
   const submittedRef = useRef(false);
 
+  const asrRetryUsedRef = useRef(false);
+
+  const retryRequestRef = useRef(null);
+
+  const quietSpeechRef = useRef({
+    startedAt: 0,
+    lastVoiceAt: 0,
+    voicedMs: 0,
+    noiseFloor: 0.0005,
+    detected: false,
+    lastFrameAt: 0
+  });
+  const asrRetryPendingRef = useRef(false);
+  const asrRetrySpeakingRef = useRef(false);
+  const asrRetryGenerationRef = useRef(0);
+
+  const [asrRetryNotice, setAsrRetryNotice] = useState("");
+  const rawASRRef = useRef(null);
+
   // Local (in-browser) Whisper transcription scratch buffer — separate from the PCM stream sent
   // to the server, which is storage-only now (the raw answer recording still needs to reach the
   // backend as labeled training data; only the transcription itself moved client-side).
@@ -303,6 +337,9 @@ function AnswerBox(props) {
   const audioSourceRef = useRef(null);
   const processorRef = useRef(null);
   const buzzerRef = useRef(props.buzzer);
+
+  const transitionActiveRef = useRef(!!props.transitionActive);
+  transitionActiveRef.current = !!props.transitionActive;
   const answerRef = useRef(props.answer);
   // The last answer text that came from Web Speech, and the word index it started at. At submit,
   // if the box still holds exactly that text (the player didn't type over it), the recognizer's
@@ -374,6 +411,7 @@ function AnswerBox(props) {
   }
 
   function buzzin() {
+    if (transitionActiveRef.current) return;
     // Someone holds the buzz, or ours is still in flight: another emit could only come back as a
     // "can't buzz" alert.
     if (buzzerRef.current) return;
@@ -385,6 +423,51 @@ function AnswerBox(props) {
     // for the echo left a full round trip of clip speech playing into the mic just as the answer
     // phase began.
     const video = document.getElementById("hls");
+
+    // RQ1: Capture media ranges for timeline validation.
+    const snapshotRanges = (ranges) => {
+      if (!ranges) return [];
+
+      const result = [];
+
+      for (let i = 0; i < Math.min(ranges.length, 100); i++) {
+        result.push({
+          start: ranges.start(i),
+          end: ranges.end(i),
+        });
+      }
+
+      return result;
+    };
+
+    // RQ1: Snapshot the browser media timeline at the buzz.
+    const buzzPlayback = {
+      schemaVersion: 1,
+      capturedAtMs: now,
+      loadedStreamId: video
+        ? (video.dataset.rq1LoadedStreamId || null)
+        : null,
+      currentTime: video && Number.isFinite(video.currentTime)
+        ? video.currentTime : null,
+      duration: video && Number.isFinite(video.duration)
+        ? video.duration : null,
+      playbackRate: video && Number.isFinite(video.playbackRate)
+        ? video.playbackRate : null,
+      paused: video ? video.paused : null,
+      ended: video ? video.ended : null,
+      seeking: video ? video.seeking : null,
+      muted: video ? video.muted : null,
+      readyState: video ? video.readyState : null,
+      networkState: video ? video.networkState : null,
+      seekableRanges: video
+        ? snapshotRanges(video.seekable) : [],
+      bufferedRanges: video
+        ? snapshotRanges(video.buffered) : [],
+      playedRanges: video
+        ? snapshotRanges(video.played) : [],
+      volume: video ? video.volume : null,
+    };
+
     if (video && !video.paused) {
       video.pause();
       pausedForBuzzRef.current = true;
@@ -400,11 +483,12 @@ function AnswerBox(props) {
       resetSpeech();
     }
     phaseMarkedRef.current = true;
-    props.buzz();
+    props.buzz(buzzPlayback);
     setTimeout(()=>{ if (textAnswer.current) textAnswer.current.focus(); }, 100);
   }
 
   function submit1(textOverride) {
+    if (transitionActiveRef.current) return;
     if (!(buzzerRef.current && buzzerRef.current === usernameRef.current)) return;
     if (submittedRef.current) return;
     submittedRef.current = true;
@@ -420,8 +504,9 @@ function AnswerBox(props) {
     // first one already ended the buzz.
     resetLocalBuffer();
     lastLocalTranscribeRef.current = Date.now();
-    if (socketRef.current) socketRef.current.emit('reset_audio_stream', {});
-    props.submit(answer, alternatives);
+    // Preserve server-side audio until the answer handler captures it.
+    props.submit(answer, rawASRRef.current);
+    rawASRRef.current = null;
     props.setAnswer("");
   }
 
@@ -542,13 +627,19 @@ function AnswerBox(props) {
 
   // Apply a locally-transcribed chunk: update the answer box when buzzed in, detect the "buzz"
   // keyword otherwise. Mirrors the old partial_transcription/final_transcription socket handlers.
-  function applyLocalTranscription(text, isFinal) {
+  function applyLocalTranscription(text, isFinal, rawText = text) {
+    if (transitionActiveRef.current) return;
     if (!text) return;
     // The truthiness check matters: buzzerRef is '' when nobody has buzzed, so if the profile
     // has not loaded yet and usernameRef is also '', this comparison was true and every pass
     // took the answer branch — writing speech into the box while making the "buzz" wake word
     // permanently undetectable.
     if (buzzerRef.current && buzzerRef.current === usernameRef.current) {
+      if (submittedRef.current || isFinal) return;
+      rawASRRef.current = {
+        rawASRTranscript: rawText,
+        asrSource: "local_whisper"
+      };
       const { cleaned, hasSubmit } = processTranscription(text);
       if (voiceDebug()) console.log('[voice] answer pass', JSON.stringify(text), '| submit:', hasSubmit);
       props.setAnswer(cleaned);
@@ -581,7 +672,8 @@ function AnswerBox(props) {
 
   async function runLocalTranscription(pcm, isFinal) {
     const epoch = transcribeEpochRef.current;
-    const text = stripNonSpeech(await localWhisper.transcribe(pcm));
+    const rawText = await localWhisper.transcribe(pcm);
+    const text = stripNonSpeech(rawText);
     // The buffer was thrown away while this pass was running (buzz-in, submit, new question),
     // so `text` describes audio that no longer applies. Dropping it here is what stops stale
     // pre-buzz speech from being written into the answer box.
@@ -589,7 +681,7 @@ function AnswerBox(props) {
     // Only partials are dropped. The buzz-out flush is deliberately a final pass over a buffer
     // that is being torn down in the same tick, so it would always look stale.
     if (!isFinal && transcribeEpochRef.current !== epoch) return;
-    applyLocalTranscription(text, isFinal);
+    applyLocalTranscription(text, isFinal, rawText);
   }
 
   // ONE recognizer for the whole voice flow: the wake word AND the spoken answer.
@@ -607,13 +699,216 @@ function AnswerBox(props) {
   //
   // Note the raw microphone audio still streams to the backend as labelled training data exactly
   // as before (see the 'audio_chunk' emit in startPCMStream); that path is untouched by this.
-  const voiceOn = speechMode === 2 && !!browserSupportsSpeechRecognition;
+  const voiceOn =
+    speechMode === 2 &&
+    !!browserSupportsSpeechRecognition &&
+    !props.transitionActive;
   const buzzedInByMe = !!props.buzzer && props.buzzer === username;
   webSpeechRef.current = voiceOn;
 
   useEffect(() => {
+    quietSpeechRef.current = {
+      startedAt: Date.now(),
+      lastVoiceAt: 0,
+      voicedMs: 0,
+      noiseFloor: quietSpeechRef.current.noiseFloor,
+      detected: false,
+      lastFrameAt: 0
+    };
+
+    retryRequestRef.current = null;
+
+    asrRetryGenerationRef.current += 1;
+    asrRetryUsedRef.current = false;
+    asrRetryPendingRef.current = false;
+    asrRetrySpeakingRef.current = false;
+
+    setAsrRetryNotice("");
+
+    const generation = asrRetryGenerationRef.current;
+
+    if (!voiceOn || !buzzedInByMe) return;
+
+    function eligible() {
+      return (
+        generation === asrRetryGenerationRef.current &&
+        webSpeechRef.current &&
+        speechModeRef.current === 2 &&
+        buzzerRef.current === usernameRef.current &&
+        !!buzzerRef.current &&
+        !transitionActiveRef.current &&
+        !submittedRef.current &&
+        !asrRetryUsedRef.current &&
+        !asrRetryPendingRef.current &&
+        !asrRetrySpeakingRef.current
+      );
+    }
+
+    function requestRetry(trigger = "unknown") {
+      if (!eligible()) return;
+
+      if (String(answerRef.current || "").trim()) return;
+
+      asrRetryPendingRef.current = true;
+
+      socketRef.current.emit(
+        "asr_retry",
+        {
+          trigger,
+          auth: props.retryAuth,
+          round: props.state.round,
+          question: props.question
+        },
+        response => {
+          if (generation !== asrRetryGenerationRef.current) {
+            return;
+          }
+
+          asrRetryPendingRef.current = false;
+
+          if (!response || !response.granted) return;
+
+          asrRetryUsedRef.current = true;
+
+          if (
+            submittedRef.current ||
+            transitionActiveRef.current ||
+            buzzerRef.current !== usernameRef.current ||
+            speechModeRef.current !== 2 ||
+            String(answerRef.current || "").trim()
+          ) {
+            return;
+          }
+
+          asrRetrySpeakingRef.current = true;
+
+          resetLocalBuffer();
+          resetSpeech();
+
+          rawASRRef.current = null;
+          props.setAnswer("");
+
+          setAsrRetryNotice(ASR_RETRY_MESSAGE);
+
+          const started = speakRetryMessage(
+            ASR_RETRY_MESSAGE
+          );
+
+          if (!started) {
+            asrRetrySpeakingRef.current = false;
+            setAsrRetryNotice(
+              "Please repeat your answer."
+            );
+          }
+        }
+      );
+    }
+
+    retryRequestRef.current = requestRetry;
+
+    const removeCaptureWatcher =
+      watchSpeechCaptureFailure({
+        isActive: eligible,
+        hasAnswer: () =>
+          !!String(answerRef.current || "").trim(),
+        onFailure: requestRetry
+      });
+
+    const removeMicWatcher = watchRetryMic(
+      suspended => {
+        if (
+          !suspended &&
+          asrRetrySpeakingRef.current &&
+          generation === asrRetryGenerationRef.current
+        ) {
+          asrRetrySpeakingRef.current = false;
+
+          markConsumed();
+
+          if (
+            !submittedRef.current &&
+            !transitionActiveRef.current &&
+            buzzerRef.current === usernameRef.current &&
+            !!buzzerRef.current &&
+            asrRetryUsedRef.current
+          ) {
+            socketRef.current.emit(
+              "asr_retry_resumed",
+              {
+                auth: props.retryAuth,
+                round: props.state.round,
+                question: props.question
+              }
+            );
+          }
+
+          setAsrRetryNotice(
+            "Listening again. Please repeat your answer."
+          );
+        }
+      }
+    );
+
+    return () => {
+      asrRetryGenerationRef.current += 1;
+      retryRequestRef.current = null;
+      removeCaptureWatcher();
+      removeMicWatcher();
+    };
+
+    // The refs intentionally hold changing answer state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    voiceOn,
+    buzzedInByMe,
+    props.question,
+    props.state.round,
+    props.retryAuth
+  ]);
+
+  // Final fallback: one retry if the answer is still empty
+  // when five seconds remain on the buzz timer.
+  useEffect(() => {
+    const remaining = Number(props.state.buzzTime);
+
+    if (
+      !voiceOn ||
+      !buzzedInByMe ||
+      !Number.isFinite(remaining) ||
+      remaining <= 0 ||
+      remaining > 5 ||
+      transitionActiveRef.current ||
+      submittedRef.current ||
+      asrRetryUsedRef.current ||
+      asrRetryPendingRef.current ||
+      asrRetrySpeakingRef.current ||
+      retryMicSuspended() ||
+      String(answerRef.current || "").trim() ||
+      !retryRequestRef.current
+    ) {
+      return;
+    }
+
+    retryRequestRef.current("empty_answer_timeout");
+
+  }, [
+    props.state.buzzTime,
+    voiceOn,
+    buzzedInByMe,
+    props.question,
+    props.state.round
+  ]);
+
+  useEffect(() => {
+    if (asrRetryNotice) {
+      alertRef.current.show(asrRetryNotice);
+    }
+  }, [asrRetryNotice]);
+
+
+  useEffect(() => {
     if (voiceOn) {
-      resetSpeech();
+      markConsumed();
       claimMic('answerbox');
     } else {
       // Released rather than merely ignored: on Chrome this audio goes to Google's servers, so
@@ -626,10 +921,27 @@ function AnswerBox(props) {
 
   useEffect(() => () => { releaseMic('answerbox'); }, []);
 
+  useEffect(() => {
+    resetLocalBuffer();
+    markConsumed();
+
+    rawASRRef.current = null;
+    buzzSentAtRef.current = 0;
+    phaseMarkedRef.current = false;
+    pausedForBuzzRef.current = false;
+
+    if (props.transitionActive) {
+      props.setAnswer("");
+    }
+
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.transitionActive]);
+
   // Move the phase boundary on every buzz transition, so the wake word is never treated as the
   // first word of the answer and a previous answer never bleeds into the next one.
   useEffect(() => {
     submittedRef.current = false;
+    rawASRRef.current = null;
     buzzSentAtRef.current = 0;
     pausedForBuzzRef.current = false;
     voiceAnswerRef.current = { text: '', from: 0 };
@@ -644,10 +956,19 @@ function AnswerBox(props) {
     const from = Math.min(consumedWordsRef.current, tokens.length);
 
     if (buzzedInByMe) {
-      if (submittedRef.current) return;
+      if (
+        submittedRef.current ||
+        asrRetrySpeakingRef.current ||
+        retryMicSuspended()
+      ) return;
       // Buzzed in: everything after the boundary IS the answer. Interim results mean this updates
       // as you talk.
-      const { cleaned, hasSubmit } = processTranscription(tokens.slice(from).join(' '));
+      const rawText = tokens.slice(from).join(' ');
+      rawASRRef.current = {
+        rawASRTranscript: rawText,
+        asrSource: "web_speech"
+      };
+      const { cleaned, hasSubmit } = processTranscription(rawText);
       if (voiceDebug()) console.log('[voice] answer', JSON.stringify(cleaned), '| submit:', hasSubmit);
       voiceAnswerRef.current = { text: cleaned, from };
       props.setAnswer(cleaned);
@@ -679,7 +1000,11 @@ function AnswerBox(props) {
       buzzSentAtRef.current = 0;
       phaseMarkedRef.current = false;
       // Nobody has the buzz, so the question should carry on playing.
-      if (pausedForBuzzRef.current && !buzzerRef.current) {
+      if (
+        pausedForBuzzRef.current &&
+        !buzzerRef.current &&
+        !transitionActiveRef.current
+      ) {
         const video = document.getElementById("hls");
         if (video) video.play().catch(() => {});
       }
@@ -756,13 +1081,136 @@ function AnswerBox(props) {
 
   const [volume, setVolume] = useState(0);
 
+  function detectQuietSpeech(pcm) {
+    const state = quietSpeechRef.current;
+    const now = Date.now();
+
+    if (!pcm || !pcm.length) return;
+
+    if (
+      transitionActiveRef.current ||
+      asrRetrySpeakingRef.current ||
+      retryMicSuspended()
+    ) return;
+
+    let sumSquares = 0;
+
+    for (let i = 0; i < pcm.length; i++) {
+      sumSquares += pcm[i] * pcm[i];
+    }
+
+    const rms = Math.sqrt(sumSquares / pcm.length);
+
+    const myBuzz =
+      !!buzzerRef.current &&
+      buzzerRef.current === usernameRef.current;
+
+    const threshold = Math.max(
+      0.0008,
+      state.noiseFloor * 1.8
+    );
+
+    // Update the ambient estimate only on quiet frames.
+    if (rms < threshold) {
+      state.noiseFloor = Math.max(
+        0.0001,
+        state.noiseFloor +
+          (rms - state.noiseFloor) * 0.025
+      );
+    }
+
+    if (
+      !myBuzz ||
+      speechModeRef.current !== 2 ||
+      !webSpeechRef.current ||
+      !retryRequestRef.current ||
+      submittedRef.current ||
+      asrRetryUsedRef.current ||
+      asrRetryPendingRef.current
+    ) return;
+
+    // A captured or manually entered answer needs no retry.
+    if (String(answerRef.current || "").trim()) {
+      state.detected = false;
+      state.voicedMs = 0;
+      state.lastVoiceAt = 0;
+      state.lastFrameAt = 0;
+      return;
+    }
+
+    // Exclude the immediate post-buzz echo.
+    if (now - state.startedAt < 350) return;
+
+    const frameMs = pcm.length / 16000 * 1000;
+
+    if (
+      state.lastFrameAt &&
+      now - state.lastFrameAt > 500
+    ) {
+      state.voicedMs = 0;
+    }
+
+    state.lastFrameAt = now;
+
+    if (rms >= threshold) {
+      state.voicedMs += frameMs;
+      state.lastVoiceAt = now;
+
+      // Reject isolated clicks and very brief noises.
+      if (state.voicedMs >= 220) {
+        state.detected = true;
+      }
+    } else if (
+      state.lastVoiceAt &&
+      now - state.lastVoiceAt > 350
+    ) {
+      state.voicedMs = 0;
+    }
+
+    // Give speech recognition time to deliver late text.
+    if (
+      state.detected &&
+      state.lastVoiceAt &&
+      now - state.lastVoiceAt >= 1800
+    ) {
+      state.detected = false;
+      state.voicedMs = 0;
+
+      if (voiceDebug()) {
+        console.log(
+          "[voice] Microphone activity without transcription; requesting ASR retry"
+        );
+      }
+
+      retryRequestRef.current("microphone_activity");
+    }
+  }
+
   function startPCMStream() {
     const ctx = audioContextRef.current;
     socketRef.current.emit('start_audio_stream', {});
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     processor.onaudioprocess = (e) => {
+      if (
+        transitionActiveRef.current ||
+        asrRetrySpeakingRef.current ||
+        retryMicSuspended()
+      ) return;
       const pcm = downsampleTo16k(e.inputBuffer.getChannelData(0), ctx.sampleRate);
-      socketRef.current.emit('audio_chunk', pcm.buffer);
+      // Check for quiet speech even when Web Speech
+      // does not produce speechstart or nomatch events.
+      detectQuietSpeech(pcm);
+
+      // Send microphone audio only during the player's answer window.
+      // Local wake-word detection remains available before buzzing.
+      if (
+        buzzerRef.current &&
+        buzzerRef.current === usernameRef.current &&
+        !submittedRef.current &&
+        socketRef.current.connected
+      ) {
+        socketRef.current.emit('audio_chunk', pcm.buffer);
+      }
 
       // With Web Speech handling recognition nothing reads the local buffer. Building it anyway
       // allocated and copied up to 10s of audio on the main thread every ~85ms, all game.
@@ -870,10 +1318,17 @@ function AnswerBox(props) {
     let stream = null;
     let audioContext = null;
     let volumeInterval = null;
+    let disposed = false;
 
     async function init() {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+        stream = await captureProcessedMicrophone();
+
+        if (disposed) {
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+
         audioStreamRef.current = stream;
 
         audioContext = new AudioContext();
@@ -900,6 +1355,8 @@ function AnswerBox(props) {
           setVolume(volumeSum / volumes.length);
         }, 100);
       } catch (e) {
+        if (disposed) return;
+
         setSpeechMode(0);
         console.error("Microphone not detected: ", e);
         alertRef.current.error("Microphone: " + (e.name || e.message || "not detected"));
@@ -909,6 +1366,8 @@ function AnswerBox(props) {
     init();
 
     return () => {
+      disposed = true;
+
       if (volumeInterval) clearInterval(volumeInterval);
       if (processorRef.current) { processorRef.current.disconnect(); processorRef.current = null; }
       socketRef.current.emit('stop_audio_stream', {});
@@ -926,7 +1385,7 @@ function AnswerBox(props) {
     <div class="answerbox-answering-bigger-wrapper">
       <div class="answerbox-answering-wrapper">
         <input
-          disabled={props.buzzer !== username}
+          disabled={props.transitionActive || props.buzzer !== username}
           type="text"
           name="name"
           value={props.answer}
@@ -939,10 +1398,24 @@ function AnswerBox(props) {
           <VoiceButton mode={speechMode} setMode={setSpeechMode} volume={volume} canClassify={true}/>
         </div>
 
-        <div class="answerbox-button" onClick={buzzin}>
+        <div
+          className="answerbox-button"
+          aria-disabled={!!props.transitionActive}
+          style={props.transitionActive
+            ? { opacity: 0.4, cursor: "not-allowed" }
+            : undefined}
+          onClick={buzzin}
+        >
           Buzz
         </div>
-        <div class="answerbox-button" onClick={() => submit1()}>
+        <div
+          className="answerbox-button"
+          aria-disabled={!!props.transitionActive}
+          style={props.transitionActive
+            ? { opacity: 0.4, cursor: "not-allowed" }
+            : undefined}
+          onClick={() => submit1()}
+        >
           Submit
         </div>
       </div>
@@ -954,7 +1427,7 @@ function AnswerBox(props) {
       {/* Mode 1 owns its own recognizer, progress bar and instructions. It is mounted only in
           mode 1 so that asr-answering's unconditional startListening() (see
           LegacyVoiceAnswering.jsx) cannot keep Web Speech open in mode 0 or mode 2. */}
-      {speechMode === 1 &&
+      {speechMode === 1 && !props.transitionActive &&
         <LegacyVoiceAnswering
           question={props.question}
           inGame={props.state.inGame}
@@ -963,7 +1436,7 @@ function AnswerBox(props) {
           onBuzzin={buzzin}
         />
       }
-      {speechMode === 2 &&
+      {speechMode === 2 && !props.transitionActive &&
         <div class="answerbox-answering-voice-instructions">
           Say <div class="answerbox-answering-voice-instructions-highlight">"buzz"</div> or click Buzz → speak → click
           <div class="answerbox-answering-voice-instructions-btn-highlight">Submit</div>
