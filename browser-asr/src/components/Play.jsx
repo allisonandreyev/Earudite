@@ -1,14 +1,56 @@
+import {
+    PYRAMIDAL_DIFFICULTIES,
+    normalizeDifficultyRange,
+    supportsDifficulty
+} from "../pyramidalDifficulty";
+// JEOPARDY_FRONTEND_FORMAT_V1
+
+import {
+    useHumanReadingAvailability,
+    getHumanReadingAvailability
+} from "../useHumanReadingAvailability";
+import {
+    normalizeQuestionFormat,
+    getQuestionFormatLabel,
+    getTextCategories
+} from "../triviaModes";
+
 import "../styles/Play.css";
-import { useState } from "react";
+import { useState, useRef } from "react";
+import {
+    peekReplayRequest,
+    consumeReplayRequest
+} from "../voice/replayRequest";
 import { useRecoilValue, useSetRecoilState } from "recoil";
 import { SOCKET, LOBBY_CODE, PLAY_SCREEN, GAMESETTINGS, AUTHTOKEN, SCREEN } from "../store";
-import Leaderboards from "./Leaderboards.jsx";
+
 import { useVoiceCommands } from "../voice/registry";
+import {
+    speakSystemMessage,
+    stopSystemSpeech,
+    repeatSystemMessage
+} from "../voice/systemSpeech";
 import { useEffect } from "react";
 import { useAlert } from 'react-alert'
 import Tutorial, { tutorialSeen } from "./Tutorial.jsx";
-import { QUESTION_MODES, useHumanQuestionCount, modeState } from "./Lobby.jsx";
+import {
+    TRIVIA_CHOICES,
+    READER_MODES,
+    normalizeReaderMode,
+    getReaderModeLabel,
+    AUDIO_TRIVIA_CATEGORIES,
+    TEXT_TRIVIA_CATEGORIES,
+    normalizeTriviaMode,
+    normalizeAudioCategory,
+    normalizeTextCategory,
+    hasAudioTrivia,
+    hasTextTrivia,
+    getTriviaModeLabel,
+    getAudioCategoryLabel,
+    getTextCategoryLabel
+} from "../triviaModes";
 import FlashOnIcon from '@material-ui/icons/FlashOn';
+
 
 
 // ASSETS
@@ -203,7 +245,14 @@ function StartCasualSoloLobbyButton(props) {
                 'questions_num': data['questions_num'],
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
-                'question_mode': data['question_mode'] || 'text',
+                'question_mode': normalizeTriviaMode(data['question_mode']),
+                'reader_mode': normalizeReaderMode(data['reader_mode']),
+                'question_format': normalizeQuestionFormat(data['question_format']),
+                'difficulty_range': normalizeDifficultyRange(data['difficulty_range']),
+                'audio_category': normalizeAudioCategory(
+                    data['audio_category'] || data['question_category']
+                ),
+                'text_category': normalizeTextCategory(data['text_category'], normalizeQuestionFormat(data['question_format'])),
             });
             setLobbyCode(data['code']);
             setPlayScreen("casualsolo");
@@ -251,7 +300,14 @@ function StartCustomLobbyButton() {
                 'questions_num': data['questions_num'],
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
-                'question_mode': data['question_mode'] || 'text',
+                'question_mode': normalizeTriviaMode(data['question_mode']),
+                'reader_mode': normalizeReaderMode(data['reader_mode']),
+                'question_format': normalizeQuestionFormat(data['question_format']),
+                'difficulty_range': normalizeDifficultyRange(data['difficulty_range']),
+                'audio_category': normalizeAudioCategory(
+                    data['audio_category'] || data['question_category']
+                ),
+                'text_category': normalizeTextCategory(data['text_category'], normalizeQuestionFormat(data['question_format'])),
             });
             setLobbyCode(data['code']);
             setPlayScreen("custom");
@@ -298,24 +354,120 @@ const QUICK_MODE_KEY = 'earudite_quickplay_mode';
 
 function loadQuickMode() {
     try {
-        const m = window.localStorage.getItem(QUICK_MODE_KEY);
-        return QUESTION_MODES.some((q) => q.id === m) ? m : 'text';
-    } catch (e) { return 'text'; }
+        const mode = normalizeTriviaMode(
+            window.localStorage.getItem(QUICK_MODE_KEY)
+        );
+
+        window.localStorage.setItem(
+            QUICK_MODE_KEY,
+            mode
+        );
+
+        return mode;
+
+    } catch (e) {
+        return "audio_trivia";
+    }
 }
 
 // Set while a Quick Play lobby is being created, so only Quick Play's listener acts on the reply.
 let quickPlayPending = false;
 
-function QuickPlayCard() {
+const CATEGORY_VOICE_PHRASES = {
+    any: [
+        "any category", "all categories",
+        "random category", "random"
+    ],
+    geo: [
+        "geography", "cultural geography",
+        "cultural geography in sound"
+    ],
+    name: [
+        "music", "songs", "name the music",
+        "music identification"
+    ],
+    person: [
+        "people", "person", "persona",
+        "who's who", "whos who", "name that persona"
+    ],
+    element: [
+        "musical elements", "music elements",
+        "elements of musical works"
+    ],
+    pop: [
+        "pop culture", "pop culture and media",
+        "entertainment"
+    ],
+    sound: [
+        "environmental sounds", "environment",
+        "sound recognition", "acoustic sounds"
+    ]
+};
+
+function QuickPlayCard({ setupOpen, setSetupOpen }) {
     const socket = useRecoilValue(SOCKET);
     const setLobbyCode = useSetRecoilState(LOBBY_CODE);
     const setPlayScreen = useSetRecoilState(PLAY_SCREEN);
     const setGameSettings = useSetRecoilState(GAMESETTINGS);
     const authtoken = useRecoilValue(AUTHTOKEN);
-    const [mode, setMode] = useState(loadQuickMode);
-    const humanCount = useHumanQuestionCount();
-    // A remembered "human" choice is useless once we know nothing has been recorded.
-    const effectiveMode = mode === 'human' && humanCount === 0 ? 'text' : mode;
+    const replayRef = useRef(peekReplayRequest());
+
+    const [mode, setMode] = useState(() => {
+        const requested = replayRef.current?.mode;
+
+        return requested
+            ? normalizeTriviaMode(requested)
+            : loadQuickMode();
+    });
+
+    const [readerMode, setReaderMode] = useState(() =>
+        normalizeReaderMode(
+            replayRef.current?.readerMode
+        )
+    );
+
+    const [questionFormat, setQuestionFormat] = useState(() =>
+        mode === "text_trivia"
+            ? (replayRef.current?.questionFormat === "single_clue"
+                ? "single_clue" : "pyramidal")
+            : "any"
+    );
+
+    const [difficultyRange, setDifficultyRange] = useState(() =>
+        normalizeDifficultyRange(
+            replayRef.current?.difficultyRange
+        )
+    );
+
+    const textCategories = getTextCategories(
+        questionFormat
+    );
+
+    const humanAvailability = useHumanReadingAvailability();
+
+
+    const [audioCategory, setAudioCategory] = useState(() =>
+        normalizeAudioCategory(
+            replayRef.current?.audioCategory
+            || replayRef.current?.category
+        )
+    );
+
+    const [textCategory, setTextCategory] = useState(() =>
+        normalizeTextCategory(
+            replayRef.current?.textCategory,
+            questionFormat
+        )
+    );
+
+    const humanReadingState = getHumanReadingAvailability(
+        mode,
+        humanAvailability,
+        questionFormat,
+        audioCategory,
+        textCategory,
+        difficultyRange
+    );
 
     useEffect(() => {
         const lobbyStateListener = (data) => {
@@ -329,20 +481,71 @@ function QuickPlayCard() {
                 'questions_num': data['questions_num'],
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
-                'question_mode': data['question_mode'] || 'text',
+                'question_mode': normalizeTriviaMode(data['question_mode']),
+                'reader_mode': normalizeReaderMode(data['reader_mode']),
+                'question_format': normalizeQuestionFormat(data['question_format']),
+                'difficulty_range': normalizeDifficultyRange(data['difficulty_range']),
+                'audio_category': normalizeAudioCategory(
+                    data['audio_category'] || data['question_category']
+                ),
+                'text_category': normalizeTextCategory(data['text_category'], normalizeQuestionFormat(data['question_format'])),
+                'question_category': data['question_category'] || 'any',
                 // Lobby opens straight on its loading screen instead of the settings.
                 'quickstart': true,
+                'spoken_feedback': data['spoken_feedback'] === true,
             });
             setLobbyCode(data['code']);
             setPlayScreen("custom");
-            socket.emit("lobbyloading", { auth: authtoken });
-            socket.emit("startgame", { auth: authtoken });
+            // Lobby.jsx starts the game after
+            // registering all response listeners.
         };
         socket.on("lobbystate", lobbyStateListener);
         return () => socket.off("lobbystate", lobbyStateListener);
     });
 
+    function chooseQuestionFormat(value) {
+
+        const format = normalizeQuestionFormat(value);
+
+        setQuestionFormat(format);
+
+        setTextCategory(
+            previous => normalizeTextCategory(
+                previous, format
+            )
+        );
+    }
+
     function quickPlay() {
+
+        if (
+            readerMode === "human" &&
+            !humanReadingState.available
+        ) {
+            window.alert(
+                humanReadingState.message
+            );
+            return;
+        }
+
+        if (quickPlayPending) return;
+
+        stopSystemSpeech();
+
+        let spokenFeedback = true;
+
+        try {
+            spokenFeedback = window.localStorage.getItem(
+                "earudite_transition_announcements"
+            ) !== "off";
+        } catch (e) {
+            // Use the default preference.
+        }
+
+        spokenFeedback = spokenFeedback &&
+            ("speechSynthesis" in window) &&
+            ("SpeechSynthesisUtterance" in window);
+
         quickPlayPending = true;
         // If the reply never comes, stop treating the next lobbystate as Quick Play's.
         setTimeout(() => { quickPlayPending = false; }, LOBBY_REQUEST_WINDOW_MS);
@@ -350,46 +553,598 @@ function QuickPlayCard() {
         socket.emit("startlobby", {
             auth: authtoken,
             gamemode: "custom",
-            settings: { ...QUICK_PLAY_SETTINGS, question_mode: effectiveMode },
+            settings: {
+                ...QUICK_PLAY_SETTINGS,
+                question_mode: mode,
+                reader_mode: readerMode,
+                question_format: questionFormat,
+                difficulty_range: supportsDifficulty(mode, questionFormat)
+                    ? difficultyRange
+                    : "any",
+                question_category: audioCategory,
+                audio_category: audioCategory,
+                text_category: normalizeTextCategory(
+                    textCategory, questionFormat
+                ),
+                spoken_feedback: spokenFeedback,
+            },
         });
     }
+
+    useEffect(() => {
+        if (!replayRef.current) return;
+
+        const request = consumeReplayRequest();
+        replayRef.current = null;
+
+        if (!request) return;
+
+        setSetupOpen(true);
+
+        if (request.autoStart) {
+            if (!quickPlayPending) quickPlay();
+        } else {
+            speakSystemMessage(
+                "Your previous settings have been restored. " +
+                "Choose a trivia mode, narrator, or category, " +
+                "or say current settings."
+            );
+        }
+
+        // A replay request is consumed only once.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     function pickMode(m) {
         setMode(m);
         try { window.localStorage.setItem(QUICK_MODE_KEY, m); } catch (e) { /* private mode */ }
     }
 
-    useVoiceCommands('play.quickPlay', [
-        {
-            id: 'play.quick',
-            label: 'Quick play',
-            phrases: ['quick play', 'quickplay', 'play now', 'quick game', 'jump in'],
-            run: quickPlay,
-        },
-    ]);
+    useEffect(() => {
+        if (!setupOpen) return;
+
+        return () => stopSystemSpeech();
+    }, [setupOpen]);
+
+    function speakSetup(message) {
+        speakSystemMessage(message);
+    }
+
+    function openVoiceSetup() {
+        setSetupOpen(true);
+
+        speakSetup(
+            "Welcome to Quick Play. Choose Audio Trivia, " +
+            "Single-Clue Text Trivia, Pyramidal Text Trivia, or Mixed Trivia. " +
+            "Then say Read by Humans or Read by Computer. " +
+            "Computer narration is the default. " +
+            "Say list modes to hear your options."
+        );
+    }
+
+    function chooseVoiceMode(selected) {
+        pickMode(selected.mode);
+        chooseQuestionFormat(selected.format);
+
+        if (selected.id === "mixed_trivia") {
+            speakSetup(
+                "Mixed Trivia selected. " +
+                "Choose Read by Humans or Read by Computer. " +
+                "Choose an audio category and a text category. " +
+                "Both are Random by default in a new setup. " +
+                "Say list categories or start game."
+            );
+        } else {
+            speakSetup(
+                `${selected.label} selected. ` +
+                "Choose Read by Humans or Read by Computer. " +
+                "Choose a category, say list categories, " +
+                "or say start game."
+            );
+        }
+    }
+
+    function chooseReaderMode(selected, announce = false) {
+        setReaderMode(
+            normalizeReaderMode(selected.id)
+        );
+
+        if (announce) {
+            speakSetup(
+                `${selected.label} selected. ` +
+                "Choose your categories or say start game."
+            );
+        }
+    }
+
+    function chooseVoiceCategory(category, kind) {
+        if (kind === "audio") {
+            setAudioCategory(category.id);
+        } else {
+            setTextCategory(category.id);
+        }
+
+        speakSetup(
+            `${kind === "audio" ? "Audio" : "Text"} category: ` +
+            `${category.label} selected. ` +
+            "Say current settings or start game."
+        );
+    }
+
+    function announceCategories() {
+        const descriptions = [];
+
+        if (hasAudioTrivia(mode)) {
+            descriptions.push(
+                "Audio categories: " +
+                "Random, Geography, Music, People, " +
+                "Musical Elements, Pop Culture, and Environmental Sounds."
+            );
+        }
+
+        if (hasTextTrivia(mode)) {
+            descriptions.push(
+                "Text categories: " +
+                textCategories.map(
+                    item => item.label
+                ).join(", ") + "."
+            );
+        }
+
+        if (mode === "mixed_trivia") {
+            descriptions.push(
+                "Say audio category followed by its name, " +
+                "or text category followed by its name."
+            );
+        }
+
+        speakSetup(descriptions.join(" "));
+    }
+
+    function announceFormats() {
+        speakSetup(
+            "Available trivia modes are Audio Trivia, " +
+            "Text Trivia, and Mixed Trivia. " +
+            "All four support human or computer narration. " +
+            "Audio Trivia includes original audio clips. " +
+            "Text Trivia supports pyramidal or single clue questions. " +
+            "Mixed Trivia combines both."
+        );
+    }
+
+    function announceSettings() {
+        const descriptions = [
+            `Trivia mode: ${getTriviaModeLabel(mode)}.`,
+            `Narration: ${getReaderModeLabel(readerMode)}.`
+        ];
+
+        if (hasAudioTrivia(mode)) {
+            descriptions.push(
+                `Audio category: ${getAudioCategoryLabel(audioCategory)}.`
+            );
+        }
+
+        if (hasTextTrivia(mode)) {
+            descriptions.push(
+                `Question format: ${getQuestionFormatLabel(questionFormat)}.`,
+                `Text category: ${getTextCategoryLabel(textCategory)}.`
+            );
+        }
+
+        descriptions.push(
+            "Five questions. Say start game when you are ready."
+        );
+
+        speakSetup(descriptions.join(" "));
+    }
+
+    function announceHelp() {
+        speakSetup(
+            "Choose Single-Clue Text Trivia, Pyramidal Text Trivia, Audio Trivia, or Mixed Trivia. " +
+            "Say Read by Humans or Read by Computer. " +
+            "Then choose your categories. " +
+            "Say list modes, list categories, current settings, " +
+            "repeat, start game, or cancel setup."
+        );
+    }
+
+    function makeCategoryCommands(categories, kind) {
+        return categories.map(category => {
+            const aliases = kind === "audio"
+                ? CATEGORY_VOICE_PHRASES[category.id] || []
+                : category.id === "Trash"
+                    ? ["pop culture", "miscellaneous"]
+                    : category.id === "any"
+                        ? ["random", "any category"]
+                        : [];
+
+            const names = Array.from(new Set([
+                category.label,
+                ...aliases
+            ]));
+
+            return {
+                id: `quick.category.${kind}.${category.id}`,
+                label: `${kind} category: ${category.label}`,
+
+                phrases: names.flatMap(name => [
+                    `${kind} category ${name}`,
+                    `select ${kind} ${name}`,
+                    ...(mode !== "mixed_trivia"
+                        ? [name, `select ${name}`]
+                        : [])
+                ]),
+
+                run: () => chooseVoiceCategory(
+                    category,
+                    kind
+                )
+            };
+        });
+    }
+
+    const categoryCommands = [
+        ...(hasAudioTrivia(mode)
+            ? makeCategoryCommands(
+                AUDIO_TRIVIA_CATEGORIES,
+                "audio"
+            )
+            : []),
+
+        ...(hasTextTrivia(mode)
+            ? makeCategoryCommands(
+                textCategories,
+                "text"
+            )
+            : [])
+    ];
+
+    const formatCommands = TRIVIA_CHOICES.map(item => ({
+        id: `quick.mode.${item.id}`,
+        label: item.label,
+        phrases: item.phrases,
+        run: () => chooseVoiceMode(item)
+    }));
+
+    useVoiceCommands('play.quickPlay', setupOpen
+        ? [
+            ...categoryCommands,
+            ...formatCommands,
+            ...READER_MODES.map(item => ({
+                id: `quick.reader.${item.id}`,
+                label: item.label,
+                phrases: item.phrases,
+                run: () => chooseReaderMode(item, true)
+            })),
+            {
+                id: 'quick.listCategories',
+                label: 'List categories',
+                phrases: [
+                    'list categories',
+                    'available categories',
+                    'what categories'
+                ],
+                run: announceCategories
+            },
+            {
+                id: 'quick.listFormats',
+                label: 'List trivia modes',
+                phrases: [
+                    'list trivia modes',
+                    'available modes',
+                    'list formats',
+                    'list modes',
+                    'question formats',
+                    'available formats'
+                ],
+                run: announceFormats
+            },
+            {
+                id: 'quick.settings',
+                label: 'Current settings',
+                phrases: [
+                    'current settings',
+                    'my selections',
+                    'selected settings'
+                ],
+                run: announceSettings
+            },
+            {
+                id: 'quick.repeat',
+                label: 'Repeat instruction',
+                phrases: [
+                    'repeat',
+                    'repeat instruction',
+                    'say that again'
+                ],
+                run: () => repeatSystemMessage()
+            },
+            {
+                id: 'quick.help',
+                label: 'Setup help',
+                phrases: [
+                    'help',
+                    'setup help',
+                    'what can i say',
+                    'list commands',
+                    'voice help'
+                ],
+                run: announceHelp
+            },
+            {
+                id: 'quick.start',
+                label: 'Start game',
+                phrases: [
+                    'start game',
+                    'start the game',
+                    'begin game',
+                    'begin quiz',
+                    'start quiz',
+                    'ready to play'
+                ],
+                run: () => {
+                    if (!quickPlayPending) {
+                        stopSystemSpeech();
+                        quickPlay();
+                    }
+                }
+            },
+            {
+                id: 'quick.back',
+                label: 'Back to Play',
+                phrases: [
+                    'back to play',
+                    'cancel setup',
+                    'close setup'
+                ],
+                run: () => {
+                    stopSystemSpeech();
+                    setSetupOpen(false);
+                }
+            }
+        ]
+        : [
+            {
+                id: 'play.quick',
+                label: 'Quick play',
+                phrases: [
+                    'quick play',
+                    'quickplay',
+                    'play now',
+                    'quick game',
+                    'jump in'
+                ],
+                run: openVoiceSetup
+            }
+        ]
+    );
+
+    if (setupOpen) {
+        return (
+            <div className="quick-setup-page">
+                <div className="quick-setup-topline">
+                    <button
+                        type="button"
+                        className="quick-setup-back"
+                        onClick={() => setSetupOpen(false)}
+                    >
+                        ← Back to Play
+                    </button>
+
+                    <div className="quick-setup-heading">
+                        Quick Play
+                    </div>
+                </div>
+
+                <div className="quick-setup-section-title">
+                    1. Choose a trivia mode
+                </div>
+
+                <div className="quick-format-grid quick-mode-grid">
+                    {TRIVIA_CHOICES.map(item => (
+                        <button
+                            key={item.id}
+                            type="button"
+                            aria-pressed={(mode === item.mode && questionFormat === item.format)}
+                            className={
+                                "quick-format-card " +
+                                ((mode === item.mode && questionFormat === item.format)
+                                    ? "quick-format-selected"
+                                    : "")
+                            }
+                            onClick={() => {
+                                pickMode(item.mode);
+                                chooseQuestionFormat(item.format);
+                            }}
+                        >
+                            <div className="quick-setup-option-icon">
+                                {item.icon}
+                            </div>
+
+                            <div className="quick-format-title">
+                                {item.label}
+                            </div>
+
+                            <div className="quick-format-description">
+                                {item.help}
+                            </div>
+                        </button>
+                    ))}
+                </div>
+
+                <div className="quick-setup-section-title">
+                    2. Choose {mode === "mixed_trivia"
+                        ? "your categories"
+                        : "a category"}
+                </div>
+
+                <div className="quick-setup-filters">
+
+                    {[
+                        {
+                            visible: hasAudioTrivia(mode),
+                            key: "audio",
+                            label: "Audio category",
+                            categories: AUDIO_TRIVIA_CATEGORIES,
+                            value: audioCategory,
+                            onChange: setAudioCategory
+                        },
+                        {
+                            visible: hasTextTrivia(mode),
+                            key: "text",
+                            label: "Text category",
+                            categories: textCategories,
+                            value: textCategory,
+                            onChange: setTextCategory
+                        },
+                        {
+                            visible: supportsDifficulty(mode, questionFormat),
+                            key: "difficulty",
+                            label: "Difficulty range",
+                            categories: PYRAMIDAL_DIFFICULTIES,
+                            value: difficultyRange,
+                            onChange: setDifficultyRange
+                        }
+                    ].filter(item => item.visible).map(item => (
+                        <label
+                            key={item.key}
+                            className="quick-setup-filter"
+                        >
+                            <span className="quick-setup-filter-label">
+                                {item.label}
+                            </span>
+
+                            <select
+                                aria-label={item.label}
+                                value={item.value}
+                                onChange={event =>
+                                    item.onChange(event.target.value)
+                                }
+                                className="quick-setup-filter-select"
+                            >
+                                {item.categories.map(category => (
+                                    <option
+                                        key={category.id}
+                                        value={category.id}
+                                    >
+                                        {category.label}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                    ))}
+                </div>
+
+                <div className="quick-setup-section-title">
+                    3. Choose question narration
+                </div>
+
+                <div className="quick-narration-grid">
+                    {READER_MODES.map(item => (
+                        <button
+                            key={item.id}
+                            type="button"
+                            aria-pressed={readerMode === item.id}
+                            className={
+                                "quick-format-card " +
+                                (readerMode === item.id
+                                    ? "quick-format-selected"
+                                    : "")
+                            }
+                            onClick={() => chooseReaderMode(item)}
+                        >
+                            <div className="quick-setup-option-icon">
+                                {item.id === "human" ? "🎙️" : "💻"}
+                            </div>
+
+                            <div className="quick-format-title">
+                                {item.label}
+                            </div>
+
+                            <div className="quick-format-description">
+                                {item.help}
+                            </div>
+
+                            {item.id === "human" && (
+                                <div
+                                    aria-live="polite"
+                                    className="quick-narration-availability"
+                                    style={{
+                                        color: humanReadingState.available
+                                            ? "#21864b"
+                                            : "#69758c"
+                                    }}
+                                >
+                                    {humanReadingState.message}
+                                </div>
+                            )}
+                        </button>
+                    ))}
+                </div>
+
+                {readerMode === "human" && (
+                    <p className="quick-setup-note">
+                        Only verified recordings are used.
+                        The game will not automatically switch to
+                        computer narration.
+
+                        {humanReadingState.available &&
+                            mode !== "mixed_trivia" &&
+                            humanReadingState.count <
+                                QUICK_PLAY_SETTINGS.questions_num && (
+                            <span className="quick-setup-short-pool">
+                                Quick Play may use fewer than
+                                {" "}
+                                {QUICK_PLAY_SETTINGS.questions_num}
+                                {" "}
+                                questions because the human recording
+                                collection is still growing.
+                            </span>
+                        )}
+                    </p>
+                )}
+
+                {mode === "mixed_trivia" && (
+                    <p className="quick-setup-note">
+                        Audio and text questions are approximately
+                        balanced and presented in randomized order.
+                    </p>
+                )}
+
+                <div className="quick-setup-footer">
+                    <button
+                        type="button"
+                        className="quick-setup-start"
+                        onClick={quickPlay}
+                    >
+                        START GAME
+                    </button>
+                </div>
+            </div>
+        );
+    }
 
     return (
-        <div class="play-gamemodecard-wrapper play-quickplay-card">
-            <div class="play-quickplay-icon"><FlashOnIcon style={{ fontSize: "3.5rem", color: "#6287f7" }}/></div>
-            <div class="play-gamemodecard-title">
+        <div className="play-gamemodecard-wrapper play-quickplay-card">
+            <div className="play-quickplay-icon">
+                <FlashOnIcon style={{
+                    fontSize: "3.5rem",
+                    color: "#6287f7"
+                }}/>
+            </div>
+
+            <div className="play-gamemodecard-title">
                 Quick Play
             </div>
-            <div class="play-gamemodecard-description">
-                Setup free mini-game!
+
+            <div className="play-gamemodecard-description">
+                Start a solo mini-game!
             </div>
-            <div class="play-quickplay-modes">
-                {QUESTION_MODES.map((m) => {
-                    const st = modeState(m, humanCount);
-                    return (
-                        <div key={m.id} title={st.help}
-                             className={"play-quickplay-mode " + (st.disabled ? "play-quickplay-mode-disabled " : "") + (effectiveMode === m.id ? "play-quickplay-mode-selected" : "")}
-                             onClick={() => { if (!st.disabled) pickMode(m.id); }}>
-                            {st.label}
-                        </div>
-                    );
-                })}
-            </div>
-            <div class="play-gamemodecard-start play-hvr-grow" onClick={quickPlay}>
+
+            <div
+                className="play-gamemodecard-start play-hvr-grow"
+                onClick={() => setSetupOpen(true)}
+            >
                 PLAY
             </div>
         </div>
@@ -415,7 +1170,14 @@ function JoinCustomLobbyCard(props) {
                 'questions_num': data['questions_num'],
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
-                'question_mode': data['question_mode'] || 'text',
+                'question_mode': normalizeTriviaMode(data['question_mode']),
+                'reader_mode': normalizeReaderMode(data['reader_mode']),
+                'question_format': normalizeQuestionFormat(data['question_format']),
+                'difficulty_range': normalizeDifficultyRange(data['difficulty_range']),
+                'audio_category': normalizeAudioCategory(
+                    data['audio_category'] || data['question_category']
+                ),
+                'text_category': normalizeTextCategory(data['text_category'], normalizeQuestionFormat(data['question_format'])),
             });
             setLobbyCode(data['code']);
             setPlayScreen("custom");
@@ -458,45 +1220,35 @@ function JoinCustomLobbyCard(props) {
 
 
 
-// Top-level tab on the Play page. Leaderboards lives here rather than in the sidenav, so the tab
-// is its own screen (5) with its own hash — "go to leaderboards" and a reload both land on it.
-function PlayTab(props) {
-    const setScreen = useSetRecoilState(SCREEN);
-    return (
-        <div className={"play-gamemode-btn " + (props.tab === props.self ? "play-gamemode-btn-selected" : "")} onClick={() => {
-            setScreen(props.screen);
-            document.location.hash = props.hash;
-        }}>
-            {props.name}
-        </div>
-    );
-}
+
 
 // play page hook
-function Play(props) {
+function Play() {
     // Only Custom is live; the casual/ranked/solo branches below are kept for when those return.
     const gamemode = "custom";
-    const tab = props.tab || "games";
+
+    const [quickSetupOpen, setQuickSetupOpen] = useState(
+        () => !!peekReplayRequest()
+    );
     // The how-to-play demo opens by itself the first time someone reaches the Play page.
     const [showTutorial, setShowTutorial] = useState(() => !tutorialSeen());
 
     return (
         <div class="play-content-wrapper">
             <div class="play-gamemode-wrapper">
-                <PlayTab name={"Games"} self={"games"} tab={tab} screen={3} hash={"play"}/>
-                <PlayTab name={"Leaderboards"} self={"leaderboards"} tab={tab} screen={5} hash={"leaderboards"}/>
+
+
                 <div class="play-howto-btn" onClick={() => setShowTutorial(true)}>How to play</div>
             </div>
             {showTutorial && <Tutorial onClose={() => setShowTutorial(false)}/>}
 
-            { tab === "leaderboards" &&
-                <div class="play-leaderboards-wrapper">
-                    <Leaderboards/>
-                </div>
-            }
 
-            { tab === "games" &&
-            <div class="play-gamemodecards-wrapper">
+
+            <div className={
+                quickSetupOpen
+                    ? "quick-setup-wrapper"
+                    : "play-gamemodecards-wrapper"
+            }>
                 { gamemode === "casual" && // casual
                     <>
                         <GamemodeComingSoonCard icon={GamemodeIcon1}/>
@@ -517,14 +1269,25 @@ function Play(props) {
                 }
                 { gamemode === "custom" && // Custom
                     <>
-                        <QuickPlayCard/>
-                        <GamemodeCard icon={GamemodeIcon4} gamesettings={gameSettingsList[5]} gamemode="custom"/>
-                        <JoinCustomLobbyCard icon={GamemodeIcon7}/>
+                        <QuickPlayCard
+                            setupOpen={quickSetupOpen}
+                            setSetupOpen={setQuickSetupOpen}
+                        />
+
+                        {!quickSetupOpen && (
+                            <>
+                                <GamemodeCard
+                                    icon={GamemodeIcon4}
+                                    gamesettings={gameSettingsList[5]}
+                                    gamemode="custom"
+                                />
+                                <JoinCustomLobbyCard icon={GamemodeIcon7}/>
+                            </>
+                        )}
                     </>
                 }
 
             </div>
-            }
         </div>
     );
 }

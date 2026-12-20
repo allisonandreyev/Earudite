@@ -1,4 +1,5 @@
 import React from "react";
+import DiagnosticErrorBoundary from "./components/DiagnosticErrorBoundary";
 import ReactDOM from "react-dom";
 import "./styles/index.css";
 import BigWhitePanel from "./components/WhitePanel";
@@ -22,14 +23,14 @@ ReactDOM.render(
   <React.StrictMode>
     <RecoilRoot>
         <AlertProvider template={AlertTemplate} {...alertConfig}>
-          <BigWhitePanel/>
+          <DiagnosticErrorBoundary name="BigWhitePanel"><BigWhitePanel/></DiagnosticErrorBoundary>
           {/* Sibling of the router on purpose — VoiceNav subscribes to react-speech-recognition,
               and its re-renders must not cascade into Game/AnswerBox, whose audio callback runs on
               the main thread. See the header comment in VoiceNav.jsx. */}
-          <VoiceNav/>
+          <DiagnosticErrorBoundary name="VoiceNav"><VoiceNav/></DiagnosticErrorBoundary>
           {/* Same reasoning as VoiceNav for the placement. Shows whether the shared
               recognizer is running and who claimed it; click x to hide it for good. */}
-          <VoiceDebug/>
+          <DiagnosticErrorBoundary name="VoiceDebug"><VoiceDebug/></DiagnosticErrorBoundary>
         </AlertProvider>
     </RecoilRoot>
   </React.StrictMode>,

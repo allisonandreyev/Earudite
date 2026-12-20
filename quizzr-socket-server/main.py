@@ -22,6 +22,7 @@ from flask_cors import CORS
 import operator
 import numpy as np
 from faster_whisper import WhisperModel
+from answer_capture_registry import AnswerCaptureRegistry
 
 app = Flask(__name__)
 CORS(app)
@@ -76,11 +77,234 @@ def get_whisper_model(model_id):
 # sid -> list of float32 16 kHz chunks. Kept as a list and joined only when an answer is uploaded:
 # concatenating on every chunk re-copied the whole question's audio ~12 times a second per player.
 audio_buffers = {}
+
+# Authorized answer attempt capture.
+answer_capture_registry = AnswerCaptureRegistry()
+answer_capture_contexts = {}
+
+# Keep expanded research capture disabled until integration
+# and consent requirements have been verified.
+ANSWER_CAPTURE_ENABLED = (
+    os.environ.get("EARUDITE_ANSWER_CAPTURE_ENABLED", "0") == "1"
+)
 STREAM_SAMPLE_RATE = 16000
 MIN_STREAM_SAMPLES = int(0.5 * STREAM_SAMPLE_RATE)   # minimum buffered audio to upload
 
 # SHARED BETWEEN THREADS
 current_lobby = {}  # UID : room name
+
+
+def _authorize_answer_capture(auth_token, user_id):
+    """Verify consent and authenticated identity before answer capture."""
+
+    if not ANSWER_CAPTURE_ENABLED:
+        return False
+
+    if not isinstance(auth_token, str) or not auth_token:
+        return False
+
+    try:
+        backend_url = os.environ.get("BACKEND_URL")
+
+        if not backend_url:
+            return False
+
+        response = requests.get(
+            backend_url.rstrip("/")
+            + "/game_answer_capture/authorize",
+            headers={"Authorization": auth_token},
+            timeout=3,
+            allow_redirects=False,
+        )
+
+        if response.status_code != 200:
+            return False
+
+        payload = response.json()
+
+        return (
+            isinstance(payload, dict)
+            and payload.get("authorized") is True
+            and payload.get("uid") == user_id
+        )
+
+    except Exception as exc:
+        print(
+            "Answer capture authorization unavailable:",
+            type(exc).__name__,
+            flush=True,
+        )
+        return False
+
+
+# Recording permissions associated with authenticated sockets.
+answer_capture_permissions = {}
+
+
+def _register_capture_permission(sid, user, auth_token):
+    """Check recording permission before gameplay."""
+
+    answer_capture_permissions.pop(sid, None)
+
+    if not ANSWER_CAPTURE_ENABLED:
+        return
+
+    if not _authorize_answer_capture(auth_token, user["uid"]):
+        return
+
+    if clients.get(sid) != user["username"]:
+        return
+
+    if reverse_clients.get(user["username"]) != sid:
+        return
+
+    answer_capture_permissions[sid] = {
+        "uid": user["uid"],
+        "username": user["username"],
+        "authorizedAt": time.time(),
+    }
+
+
+
+def _start_game_answer_capture(
+    sid, user, game, attempt_number=1, buzz_id=None
+):
+    if not ANSWER_CAPTURE_ENABLED:
+        return None
+
+    permission = answer_capture_permissions.get(sid)
+
+    if not permission:
+        return None
+
+    if permission["uid"] != user["uid"]:
+        return None
+
+    username = user["username"]
+
+    if permission["username"] != username:
+        return None
+
+    if clients.get(sid) != username:
+        return None
+
+    if reverse_clients.get(username) != sid:
+        return None
+
+    if not game.active_game or not game.active_buzz[0]:
+        return None
+
+    if game.buzzer != username:
+        return None
+
+    return answer_capture_registry.start(
+        sid=sid,
+        session_id=game.rating_session_id,
+        username=username,
+        qid=game.answering_ids[game.round - 1][game.question - 1],
+        round_num=game.round,
+        question_num=game.question,
+        attempt_number=attempt_number,
+        buzz_id=buzz_id,
+    )
+
+
+
+from answer_capture_storage import save_recording
+from eventlet.semaphore import Semaphore
+
+_capture_write_slots = Semaphore(8)
+_capture_write_serial = Semaphore(1)
+
+
+def _persist_answer_capture(pcm, metadata):
+    try:
+        with _capture_write_serial:
+            eventlet.tpool.execute(
+                save_recording, pcm, metadata
+            )
+    except Exception as exc:
+        print(
+            "Answer recording storage failed:",
+            type(exc).__name__,
+            flush=True,
+        )
+    finally:
+        _capture_write_slots.release()
+
+
+def _queue_answer_capture_save(result):
+    if result is None:
+        return False
+
+    if not _capture_write_slots.acquire(blocking=False):
+        print("Answer recording queue full", flush=True)
+        return False
+
+    try:
+        eventlet.spawn_n(_persist_answer_capture, *result)
+    except Exception:
+        _capture_write_slots.release()
+        return False
+
+    return True
+
+
+
+def _finish_game_answer_capture(
+    sid, attempt_id, outcome, **metadata
+):
+    try:
+        result = answer_capture_registry.finish(
+            sid,
+            outcome,
+            attempt_id=attempt_id,
+            **metadata,
+        )
+
+        if result is None:
+            return False
+
+        return _queue_answer_capture_save(result)
+
+    except Exception as exc:
+        print(
+            "Answer capture finalization failed:",
+            type(exc).__name__,
+            flush=True,
+        )
+        return False
+
+
+
+def _finish_current_buzz_capture(game, outcome, **metadata):
+    for sid, ctx in list(answer_capture_contexts.items()):
+        if ctx["game"] is not game:
+            continue
+
+        if ctx["buzz"] is not game.active_buzz:
+            continue
+
+        if answer_capture_contexts.get(sid) is not ctx:
+            continue
+
+        answer_capture_contexts.pop(sid, None)
+
+        final_metadata = {}
+
+        if outcome in ("submitted", "evaluation_failed"):
+            final_metadata.update(
+                ctx.get("submission", {})
+            )
+
+        final_metadata.update(metadata)
+
+        _finish_game_answer_capture(
+            sid,
+            ctx["attemptId"],
+            outcome,
+            **final_metadata,
+        )
 
 
 def resolve_lobby(username):
@@ -318,6 +542,7 @@ def start_lobby(json, methods=['GET', 'POST']):
     old_lobby = current_lobby.pop(username, None)
     if old_lobby and old_lobby in lobbies:
         try:
+            lobbies[old_lobby].participant_uids.pop(username, None)
             lobbies[old_lobby].leave(username)
         except Exception:
             pass
@@ -329,12 +554,19 @@ def start_lobby(json, methods=['GET', 'POST']):
     while lobbycode in lobbies:
         lobbycode = lobbycode_generator(6)
     lobbies[lobbycode] = lobby.Lobby(username, lobbycode, json['gamemode'], json['auth'])
+
+    if user.get("uid"):
+        lobbies[lobbycode].participant_uids[username] = user["uid"]
     # Quick Play creates its lobby with its settings already applied, so the client can start the
     # game straight away instead of walking through the settings screen.
     if isinstance(json.get('settings'), dict):
         lobbies[lobbycode].update_settings(json['settings'])
     join_room(lobbycode)
     current_lobby[username] = lobbycode
+    eventlet.spawn(
+        _register_capture_permission,
+        request.sid, user, json['auth']
+    )
     print("Lobby started. Code: " + lobbycode)
     emit('lobbystate', lobbies[lobbycode].state(), to=lobbycode)
     emit('alert', ['success', 'Started lobby ' + lobbycode])
@@ -359,9 +591,17 @@ def join_lobby(json, methods=['GET', 'POST']):
         emit('alert', ['error', 'Lobby ' + str(lobbycode) + ' does not exist'])
         return
     if lobbies[lobbycode].join(username):
+
+        if user.get("uid"):
+            lobbies[lobbycode].participant_uids[username] = user["uid"]
+
         current_lobby[username] = lobbycode
         join_room(lobbycode)
         emit('lobbystate', lobbies[lobbycode].state(), to=lobbycode)
+        eventlet.spawn(
+            _register_capture_permission,
+            request.sid, user, json['auth']
+        )
         emit('alert', ['success', 'Joined lobby ' + str(lobbycode)])
         emit('alert', ['success', str(username) + ' joined the lobby'], include_self=False, to=lobbycode)
     else:
@@ -408,11 +648,34 @@ def leave_lobby(json, methods=['GET', 'POST']):
     if lobby is None:
         return
 
+    sid = request.sid
+    permission = answer_capture_permissions.get(sid)
+
+    if (
+        permission
+        and permission["uid"] == user["uid"]
+        and clients.get(sid) == username
+        and reverse_clients.get(username) == sid
+    ):
+        answer_capture_contexts.pop(sid, None)
+        capture = answer_capture_registry.get(sid)
+
+        if capture is not None:
+            _finish_game_answer_capture(
+                sid,
+                capture.attempt_id,
+                "interrupted",
+                correct=None,
+            )
+
+        answer_capture_permissions.pop(sid, None)
+
     leave_room(lobby)
 
     if lobby not in lobbies:
         return
 
+    lobbies[lobby].participant_uids.pop(username, None)
     lobbies[lobby].leave(username)
     emit('lobbystate', lobbies[lobby].state(), to=lobby)
     emit('alert', ['show', str(username) + ' left the lobby'], to=lobby)
@@ -440,6 +703,69 @@ def start_game(json, methods=['GET', 'POST']):
         emit('gamestarted', {}, to=lobby)
 
 
+# Solo-game spoken feedback completion.
+@socketio.on("next_question")
+def next_question(data):
+    if not isinstance(data, dict) or not data.get("auth"):
+        return False
+
+    try:
+        user = get_user(data["auth"])
+        username = user["username"]
+        sid = request.sid
+
+        if (
+            clients.get(sid) != username
+            or reverse_clients.get(username) != sid
+        ):
+            return False
+
+        lobby = resolve_lobby(username)
+
+        if lobby is None or lobby not in games:
+            return False
+
+        return games[lobby].request_next_question(
+            username,
+            int(data["round"]),
+            int(data["question"]),
+            data.get("inTransition") is True
+        )
+
+    except Exception as exc:
+        print("Next question request failed:",
+              type(exc).__name__, flush=True)
+        return False
+
+
+@socketio.on('spokenfeedbackcomplete')
+def spoken_feedback_complete(data):
+    if not isinstance(data, dict):
+        return
+
+    if not data.get('auth'):
+        return
+
+    try:
+        user = get_user(data['auth'])
+        username = user['username']
+        gamecode = resolve_lobby(username)
+
+        if gamecode is None or gamecode not in games:
+            return
+
+        if data.get('gamecode') != gamecode:
+            return
+
+        games[gamecode].complete_spoken_feedback(
+            username,
+            data.get('transition_id')
+        )
+
+    except Exception as e:
+        print(f"Spoken feedback completion failed: {e}")
+
+
 # Socket endpoint for buzzing in game
 @socketio.on('buzz')
 def buzz(json, methods=['GET', 'POST']):
@@ -450,8 +776,36 @@ def buzz(json, methods=['GET', 'POST']):
         return
     username = user['username']
 
-    buzzed = games[lobby].buzz(username)
+    game = games[lobby]
+
+    buzzed = game.buzz(
+        username,
+        playback=json.get("playback")
+    )
     if buzzed == 2:
+        try:
+            sid = request.sid
+            capture = _start_game_answer_capture(
+                sid, user, game
+            )
+
+            if capture is not None:
+                game.answer_capture_callback = (
+                    _finish_current_buzz_capture
+                )
+                answer_capture_contexts[sid] = {
+                    "game": game,
+                    "buzz": game.active_buzz,
+                    "attemptId": capture.attempt_id,
+                }
+
+        except Exception as exc:
+            print(
+                "Answer capture start failed:",
+                type(exc).__name__,
+                flush=True,
+            )
+
         emit('buzzed', username, to=lobby)
     elif buzzed == 1:
         emit('buzzrejected', {})
@@ -459,6 +813,139 @@ def buzz(json, methods=['GET', 'POST']):
     elif buzzed == 0:
         emit('buzzrejected', {})
         emit('alert', ['error', "You can't buzz right now"])
+
+
+# Request one additional opportunity after speech capture fails.
+@socketio.on('asr_retry')
+def asr_retry(data):
+
+    if not isinstance(data, dict):
+        print("ASR_RETRY_DIAG: invalid_payload", flush=True)
+        return {"granted": False}
+
+    try:
+        user = get_user(data['auth'])
+        username = user['username']
+        lobby = resolve_lobby(username)
+
+        if lobby is None or lobby not in games:
+            print("ASR_RETRY_DIAG: lobby_or_game_missing", flush=True)
+            return {"granted": False}
+
+        round_num = int(data['round'])
+        question_num = int(data['question'])
+
+    except Exception as exc:
+        print("ASR_RETRY_DIAG: request_validation_failed",
+              type(exc).__name__, flush=True)
+        return {"granted": False}
+
+    print("ASR_RETRY_DIAG: request_validated",
+          "round:", round_num,
+          "question:", question_num,
+          flush=True)
+
+    game = games[lobby]
+
+    granted = game.request_asr_retry(
+        username,
+        round_num,
+        question_num,
+        trigger=data.get("trigger", "unknown")
+    )
+
+
+    if granted and ANSWER_CAPTURE_ENABLED:
+        try:
+            sid = request.sid
+            ctx = answer_capture_contexts.get(sid)
+            capture = answer_capture_registry.get(sid)
+            permission = answer_capture_permissions.get(sid)
+
+            if (
+                ctx and capture and permission
+                and permission["uid"] == user["uid"]
+                and clients.get(sid) == username
+                and reverse_clients.get(username) == sid
+                and ctx["game"] is game
+                and ctx["buzz"] is game.active_buzz
+                and ctx["attemptId"] == capture.attempt_id
+                and game.active_buzz[0]
+                and game.buzzer == username
+                and game.round == round_num
+                and game.question == question_num
+            ):
+                buzz_id = capture.buzz_id
+                attempt_number = capture.metadata["attemptNumber"] + 1
+
+                answer_capture_contexts.pop(sid, None)
+
+                _finish_game_answer_capture(
+                    sid, capture.attempt_id,
+                    "retry_requested",
+                    correct=None,
+                    retryTrigger=str(data.get("trigger", "unknown"))[:200],
+                )
+
+                retry = _start_game_answer_capture(
+                    sid, user, game,
+                    attempt_number=attempt_number,
+                    buzz_id=buzz_id,
+                )
+
+                if retry is not None:
+                    answer_capture_contexts[sid] = {
+                        "game": game,
+                        "buzz": game.active_buzz,
+                        "attemptId": retry.attempt_id,
+                    }
+
+        except Exception as exc:
+            print(
+                "Retry capture failed:",
+                type(exc).__name__,
+                flush=True,
+            )
+
+    print("ASR_RETRY_DIAG: authorization_result",
+          bool(granted), flush=True)
+
+    return {
+        "granted": bool(granted),
+        "remaining": (
+            max(0.0, game.get_buzz_time())
+            if granted else 0.0
+        )
+    }
+
+
+@socketio.on('asr_retry_resumed')
+def asr_retry_resumed(data):
+
+    if not isinstance(data, dict):
+        return {"recorded": False}
+
+    try:
+        user = get_user(data['auth'])
+        username = user['username']
+        lobby = resolve_lobby(username)
+
+        if lobby is None or lobby not in games:
+            return {"recorded": False}
+
+        round_num = int(data['round'])
+        question_num = int(data['question'])
+
+        recorded = games[lobby].record_asr_retry_resumed(
+            username,
+            round_num,
+            question_num
+        )
+
+        return {"recorded": bool(recorded)}
+
+    except Exception:
+        return {"recorded": False}
 
 
 # Socket endpoint for answering by text
@@ -474,8 +961,43 @@ def answer(json, methods=['GET', 'POST']):
     # Snapshot the streamed answer audio before game.answer() yields to eventlet
     sid = request.sid
     chunks = audio_buffers.get(sid)
-    answer_audio = np.concatenate(chunks) if chunks else None
+    answer_audio = (
+        np.concatenate(chunks)
+        if chunks and not ANSWER_CAPTURE_ENABLED
+        else None
+    )
     auth_token = json['auth']
+
+
+    ctx = answer_capture_contexts.get(sid)
+    permission = answer_capture_permissions.get(sid)
+    game = games[lobby]
+
+    if (
+        ANSWER_CAPTURE_ENABLED
+        and ctx
+        and permission
+        and permission["uid"] == user["uid"]
+        and clients.get(sid) == username
+        and reverse_clients.get(username) == sid
+        and ctx["game"] is game
+        and ctx["buzz"] is game.active_buzz
+        and game.active_buzz[0]
+        and game.buzzer == username
+        and game.answer_in_flight_until is None
+    ):
+        ctx["submission"] = {
+            "answer": json["answer"],
+        }
+
+        raw = json.get("rawASRTranscript")
+        source = json.get("asrSource")
+
+        if isinstance(raw, str) and source in (
+            "web_speech", "local_whisper"
+        ):
+            ctx["submission"]["rawASRTranscript"] = raw[:10000]
+            ctx["submission"]["asrSource"] = source
 
     answered = games[lobby].answer(username, json['answer'])
     if answered is None:
@@ -486,29 +1008,147 @@ def answer(json, methods=['GET', 'POST']):
 
     # Upload the answer recording to the shared DB (GridFS) via the backend
     meta = games[lobby].last_answer_meta
+    if meta is not None:
+        meta = dict(meta)
+        raw_asr = json.get("rawASRTranscript")
+        asr_source = json.get("asrSource")
+
+        if isinstance(raw_asr, str) and asr_source in (
+            "web_speech", "local_whisper"
+        ):
+            meta["rawASRTranscript"] = raw_asr[:10000]
+            meta["asrSource"] = asr_source
+
     if answer_audio is not None and meta is not None and len(answer_audio) >= MIN_STREAM_SAMPLES:
         wav_bytes = _pcm_to_wav_bytes(answer_audio)
         eventlet.spawn(_upload_answer_audio, wav_bytes, auth_token, meta)
 
 
-# Socket endpoint for giving vote feedback
-@socketio.on('feedback')
-def answer(json, methods=['GET', 'POST']):
-    user = get_user(json['auth'])
-    username = user['username']
-    lobby = resolve_lobby(user['username'])
-    if lobby is None:
-        emit('alert', ['error', 'You are not in a lobby'])
-        return
-    vote = json['vote']
-    print(username + " rated a recording " + vote)
-    if lobby in games.keys():
-        game = games[lobby]
-        qid = game.questions[game.question - 1][0]
-        if vote == "good":
-            requests.patch(os.environ.get("BACKEND_URL") + '/upvote/' + qid, headers={"Authorization": json['auth']})
-        if vote == "bad":
-            requests.patch(os.environ.get("BACKEND_URL") + '/downvote/' + qid, headers={"Authorization": json['auth']})
+# HUMAN_READING_RATINGS_V1
+
+@socketio.on("feedback")
+def recording_feedback(data):
+    """Save feedback for an authorized human narration."""
+
+    if not isinstance(data, dict):
+        return {
+            "saved": False,
+            "error": "Invalid feedback request"
+        }
+
+    auth_token = data.get("auth")
+    rating_token = data.get("ratingToken")
+    vote = data.get("vote")
+
+    if (
+        not isinstance(auth_token, str)
+        or not auth_token
+        or not isinstance(rating_token, str)
+        or not rating_token
+        or len(rating_token) > 32768
+        or vote not in ("good", "bad")
+    ):
+        return {
+            "saved": False,
+            "error": "Invalid rating information"
+        }
+
+    try:
+        user = get_user(auth_token)
+
+        if not user.get("uid") or not user.get("username"):
+            raise ValueError("Invalid authenticated listener")
+
+    except Exception:
+        return {
+            "saved": False,
+            "error": "Authentication required"
+        }
+
+    # The signed authorization remains valid after lobby cleanup.
+    # Do not use the current question or current lobby as the target.
+
+    try:
+        from reading_rating_tokens import verify_rating_token
+
+        target = verify_rating_token(
+            rating_token,
+            user["username"]
+        )
+
+    except (ValueError, TypeError):
+        return {
+            "saved": False,
+            "error": "Invalid or expired rating authorization"
+        }
+
+    except Exception:
+        return {
+            "saved": False,
+            "error": "Rating service unavailable"
+        }
+
+    try:
+        response = requests.post(
+            os.environ["BACKEND_URL"].rstrip("/")
+            + "/human-reading/ratings",
+            headers={
+                "Authorization": auth_token
+            },
+            json={
+                "ratingToken": rating_token,
+                "vote": 1 if vote == "good" else -1
+            },
+            timeout=10
+        )
+
+        if response.status_code != 200:
+            print(
+                "Reading rating rejected:",
+                response.status_code,
+                flush=True
+            )
+
+            return {
+                "saved": False,
+                "error": "Could not save recording rating"
+            }
+
+        result = response.json()
+
+        if (
+            not isinstance(result, dict)
+            or result.get("saved") is not True
+            or result.get("readingId") != target["readingId"]
+            or result.get("vote") != (
+                1 if vote == "good" else -1
+            )
+        ):
+            return {
+                "saved": False,
+                "error": "Rating storage not confirmed"
+            }
+
+        print("Human reading rating saved", flush=True)
+
+        return {
+            "saved": True,
+            "readingId": target["readingId"],
+            "streamId": target["streamId"],
+            "vote": vote
+        }
+
+    except Exception as exc:
+        print(
+            "Reading rating request failed:",
+            type(exc).__name__,
+            flush=True
+        )
+
+        return {
+            "saved": False,
+            "error": "Rating service temporarily unavailable"
+        }
 
 
 # Socket endpoint for Whisper audio answer results
@@ -522,7 +1162,33 @@ def audioanswer(json, methods=['GET', 'POST']):
         return
 
     transcription = json.get('transcription', '')
+
+    sid = request.sid
+    ctx = answer_capture_contexts.get(sid)
+    permission = answer_capture_permissions.get(sid)
+    game = games[lobby]
+
+    if (
+        ANSWER_CAPTURE_ENABLED
+        and ctx and permission
+        and permission["uid"] == user["uid"]
+        and clients.get(sid) == username
+        and reverse_clients.get(username) == sid
+        and ctx["game"] is game
+        and ctx["buzz"] is game.active_buzz
+        and game.active_buzz[0]
+        and game.buzzer == username
+        and game.answer_in_flight_until is None
+        and isinstance(transcription, str)
+    ):
+        ctx["submission"] = {
+            "answer": transcription,
+            "rawASRTranscript": transcription[:10000],
+        }
+
     answered = games[lobby].classifier_answer(username, transcription)
+    if answered is None:
+        return
     if not answered:
         emit('alert', ['error', "You can't answer right now"])
 
@@ -555,11 +1221,28 @@ def rejoin(json, methods=['GET', 'POST']):
         user = get_user(json['auth'])
     except Exception:
         return
-    resolve_lobby(user['username'])
+    if resolve_lobby(user['username']) is not None:
+        eventlet.spawn(
+            _register_capture_permission,
+            request.sid, user, json['auth']
+        )
 
 
 @socketio.on('disconnect')
 def user_disconnected():
+    sid = request.sid
+    answer_capture_contexts.pop(sid, None)
+    capture = answer_capture_registry.get(sid)
+
+    if capture is not None:
+        _finish_game_answer_capture(
+            sid,
+            capture.attempt_id,
+            "disconnected",
+            correct=None,
+        )
+
+    answer_capture_permissions.pop(request.sid, None)
     audio_buffers.pop(request.sid, None)
     username = clients.get(request.sid)
     if username is None:
@@ -618,6 +1301,10 @@ def _upload_answer_audio(wav_bytes, auth_token, meta):
             "transcript": meta.get("answer", ""),
             "correct": "true" if meta.get("correct") else "false",
         }
+        if "rawASRTranscript" in meta:
+            data["rawASRTranscript"] = meta["rawASRTranscript"]
+            data["asrSource"] = meta["asrSource"]
+
         resp = requests.post(
             os.environ.get("BACKEND_URL") + "/game_answer_audio",
             files=files,
@@ -644,7 +1331,54 @@ def handle_audio_chunk(data):
     sid = request.sid
     if sid not in audio_buffers:
         return
-    audio_buffers[sid].append(np.frombuffer(data, dtype=np.float32))
+    pcm = np.frombuffer(data, dtype=np.float32)
+    audio_buffers[sid].append(pcm)
+
+    try:
+        ctx = answer_capture_contexts.get(sid)
+        permission = answer_capture_permissions.get(sid)
+
+        if not ANSWER_CAPTURE_ENABLED or not ctx or not permission:
+            return
+
+        game = ctx["game"]
+        username = permission["username"]
+
+        if clients.get(sid) != username:
+            return
+
+        if reverse_clients.get(username) != sid:
+            return
+
+        if not game.active_game or not game.active_buzz[0]:
+            return
+
+        if game.active_buzz is not ctx["buzz"]:
+            return
+
+        if game.buzzer != username:
+            return
+
+        if game.answer_in_flight_until is not None:
+            return
+
+        if game.get_buzz_time() <= 0:
+            return
+
+        answer_capture_registry.append(
+            sid, pcm,
+            game.rating_session_id,
+            username,
+            game.round,
+            game.question,
+        )
+
+    except Exception as exc:
+        print(
+            "Answer capture append failed:",
+            type(exc).__name__,
+            flush=True,
+        )
 
 
 @socketio.on('reset_audio_stream')

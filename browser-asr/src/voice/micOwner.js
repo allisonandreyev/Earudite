@@ -34,7 +34,52 @@ try {
 // recognition.start(track) is supported in current Chrome. Browsers that don't support the
 // argument ignore it (extra WebIDL arguments are dropped) and keep using their own capture, which
 // is no worse than before.
-const PROCESSED_AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+const PROCESSED_AUDIO = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true
+};
+
+export async function captureProcessedMicrophone() {
+  let stream = null;
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        ...PROCESSED_AUDIO,
+        echoCancellation: { exact: "all" }
+      }
+    });
+
+    const track = stream.getAudioTracks()[0];
+    const settings = track?.getSettings?.() || {};
+
+    if (
+      settings.echoCancellation === "all" ||
+      settings.echoCancellation === true
+    ) {
+      return stream;
+    }
+
+    stream.getTracks().forEach(t => t.stop());
+
+  } catch (error) {
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+    }
+
+    if (
+      error.name === "NotAllowedError" ||
+      error.name === "NotFoundError"
+    ) {
+      throw error;
+    }
+  }
+
+  return navigator.mediaDevices.getUserMedia({
+    audio: PROCESSED_AUDIO
+  });
+}
 let processedStream = null;
 let processedRequest = null;
 
@@ -46,7 +91,7 @@ function processedTrack() {
 function requestProcessedStream() {
   if (processedTrack()) return Promise.resolve();
   if (!processedRequest) {
-    processedRequest = navigator.mediaDevices.getUserMedia({ audio: PROCESSED_AUDIO })
+    processedRequest = captureProcessedMicrophone()
       .then((stream) => {
         processedStream = stream;
         // The OS or the user can end the track (device unplugged, permission revoked). Fall back
@@ -80,13 +125,237 @@ try {
   // no Web Speech support in this browser — nothing to patch
 }
 
+// Track native recognition events independently of requested state.
+const recognitionDiagnostics = {
+  active: false,
+  audioActive: false,
+  speechActive: false,
+  lastEvent: "initializing",
+  lastError: "",
+  lastResultAt: 0,
+  starts: 0,
+  ends: 0,
+  errors: 0
+};
+
+try {
+  const recognition = SpeechRecognition.getRecognition();
+
+  if (recognition) {
+    const events = [
+      "start",
+      "end",
+      "audiostart",
+      "audioend",
+      "speechstart",
+      "speechend",
+      "result",
+      "nomatch",
+      "error"
+    ];
+
+    events.forEach(name => {
+      recognition.addEventListener(name, event => {
+        recognitionDiagnostics.lastEvent = name;
+
+        if (name === "start") {
+          recognitionDiagnostics.active = true;
+          recognitionDiagnostics.lastError = "";
+          recognitionDiagnostics.starts += 1;
+        }
+
+        if (name === "end") {
+          recognitionDiagnostics.active = false;
+          recognitionDiagnostics.audioActive = false;
+          recognitionDiagnostics.speechActive = false;
+          recognitionDiagnostics.ends += 1;
+        }
+
+        if (name === "audiostart") {
+          recognitionDiagnostics.audioActive = true;
+        }
+
+        if (name === "audioend") {
+          recognitionDiagnostics.audioActive = false;
+          recognitionDiagnostics.speechActive = false;
+        }
+
+        if (name === "speechstart") {
+          recognitionDiagnostics.speechActive = true;
+        }
+
+        if (name === "speechend") {
+          recognitionDiagnostics.speechActive = false;
+        }
+
+        if (name === "result") {
+          recognitionDiagnostics.lastResultAt = Date.now();
+        }
+
+        if (name === "error") {
+          recognitionDiagnostics.lastError =
+            event.error || "unknown";
+          recognitionDiagnostics.errors += 1;
+        }
+
+        notify();
+      });
+    });
+  }
+} catch (error) {
+  recognitionDiagnostics.lastError =
+    "diagnostics unavailable";
+}
+
 const claims = new Set();
+const suspensions = new Set();
+const suspensionWatchers = new Set();
+
+export function isMicSuspended() {
+  return suspensions.size > 0;
+}
+
+export function watchMicSuspension(fn) {
+  suspensionWatchers.add(fn);
+  return () => suspensionWatchers.delete(fn);
+}
+
+function notifySuspension() {
+  suspensionWatchers.forEach(fn => {
+    try { fn(isMicSuspended()); } catch (e) {}
+  });
+}
+
+export function suspendMic(owner) {
+  const wasSuspended = isMicSuspended();
+  suspensions.add(owner);
+
+  if (!wasSuspended) notifySuspension();
+
+  sync();
+}
+
+export function resumeMic(owner) {
+  const wasSuspended = isMicSuspended();
+  suspensions.delete(owner);
+
+  if (wasSuspended && !isMicSuspended()) {
+    notifySuspension();
+  }
+
+  sync();
+}
 const watchers = new Set();
 let listening = false;
 let flushQueued = false;
 
+let recoveryPending = false;
+let inactiveSince = 0;
+let lastRecoveryAt = 0;
+let recoveryAttempts = 0;
+
+const RECOVERY_INTERVAL_MS = 1000;
+const INACTIVE_GRACE_MS = 2500;
+const RECOVERY_COOLDOWN_MS = 5000;
+
+async function recoverRecognition() {
+  const want = claims.size > 0 && !isMicSuspended();
+
+  if (
+    !want ||
+    !listening ||
+    recoveryPending ||
+    processedRequest
+  ) {
+    inactiveSince = 0;
+    return;
+  }
+
+  if (recognitionDiagnostics.active) {
+    inactiveSince = 0;
+    return;
+  }
+
+  const fatalErrors = [
+    "not-allowed",
+    "service-not-allowed",
+    "audio-capture",
+    "language-not-supported"
+  ];
+
+  if (
+    fatalErrors.includes(
+      recognitionDiagnostics.lastError
+    )
+  ) return;
+
+  const now = Date.now();
+
+  if (!inactiveSince) {
+    inactiveSince = now;
+    return;
+  }
+
+  if (
+    now - inactiveSince < INACTIVE_GRACE_MS ||
+    now - lastRecoveryAt < RECOVERY_COOLDOWN_MS
+  ) return;
+
+  recoveryPending = true;
+  lastRecoveryAt = now;
+  recoveryAttempts += 1;
+
+  try {
+    const manager =
+      SpeechRecognition.getRecognitionManager();
+
+    if (!manager || !manager.getRecognition()) return;
+
+    // Ask the installed library to recover its session.
+    // Do not abort a healthy active recognizer.
+    if (manager.listening) {
+      await Promise.race([
+        SpeechRecognition.abortListening(),
+        new Promise(resolve =>
+          setTimeout(resolve, 1500)
+        )
+      ]);
+    }
+
+    if (
+      !claims.size ||
+      isMicSuspended()
+    ) return;
+
+    await requestProcessedStream();
+
+    if (
+      !claims.size ||
+      isMicSuspended()
+    ) return;
+
+    await SpeechRecognition.startListening({
+      continuous: true,
+      language: RECOGNITION_LANGUAGE
+    });
+
+  } catch (error) {
+    recognitionDiagnostics.lastError =
+      error.name || "recovery-failed";
+  } finally {
+    recoveryPending = false;
+    inactiveSince = 0;
+    notify();
+  }
+}
+
+setInterval(
+  recoverRecognition,
+  RECOVERY_INTERVAL_MS
+);
+
 function apply() {
-  const want = claims.size > 0;
+  const want = claims.size > 0 && !isMicSuspended();
   if (want === listening) { notify(); return; }
   listening = want;
   if (!want) {
@@ -98,7 +367,10 @@ function apply() {
   // Get the echo-cancelled track before the first start, so even the first words are clean.
   // Without mic permission this resolves with no track and the recognizer uses its own capture.
   requestProcessedStream().then(() => {
-    if (!listening) { releaseProcessedStream(); return; }  // released while we waited
+    if (!listening || isMicSuspended()) {
+      releaseProcessedStream();
+      return;
+    }  // released while we waited
     try {
       SpeechRecognition.startListening({ continuous: true, language: RECOGNITION_LANGUAGE });
     } catch (e) {
@@ -128,7 +400,30 @@ export function releaseMic(owner) { claims.delete(owner); sync(); }
 
 // For the debug overlay: who wants the mic, and is it actually running.
 export function micStatus() {
-  return { owners: Array.from(claims), listening: listening, echoCancelled: !!processedTrack() };
+  const track = processedTrack();
+
+  const settings = track && track.getSettings
+    ? track.getSettings()
+    : {};
+
+  return {
+    owners: Array.from(claims),
+    listening,
+    requested: claims.size > 0 && !isMicSuspended(),
+    suspended: isMicSuspended(),
+    suspensions: Array.from(suspensions),
+    trackLive: !!track,
+    echoCancelled:
+      settings.echoCancellation === true ||
+      settings.echoCancellation === "all" ||
+      settings.echoCancellation === "remote-only",
+    echoCancellationMode: settings.echoCancellation ?? "unknown",
+    noiseSuppression: settings.noiseSuppression === true,
+    autoGainControl: settings.autoGainControl === true,
+    recoveryAttempts,
+    recoveryPending,
+    ...recognitionDiagnostics
+  };
 }
 
 export function watchMic(fn) {

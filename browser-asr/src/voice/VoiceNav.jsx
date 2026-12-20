@@ -7,12 +7,26 @@ import {
   matchIntent, matchTiered, isNavAllowed, choiceIntents, hasExtension,
   navIntentForGroup, menuChoiceIntent,
 } from "./intents";
-import { getRegisteredIntents } from "./registry";
-import { claimMic, releaseMic } from "./micOwner";
+import {
+  getRegisteredIntents,
+  usePostgameVoiceAllowed
+} from "./registry";
+import {
+  claimMic,
+  releaseMic,
+  isMicSuspended,
+  watchMicSuspension
+} from "./micOwner";
 import {
   getScreenControls, getGroupControls, findNavItem, showChoiceBadges, clearChoiceBadges,
 } from "./domControls";
 import "../styles/VoiceNav.css";
+
+function practiceOwnsVoice() {
+  return !!document.querySelector(
+    'audio[data-practice-active="true"]'
+  );
+}
 
 const STORAGE_KEY = 'earudite_voice_nav_enabled';
 
@@ -84,7 +98,9 @@ function VoiceNav() {
   pendingRef.current = pending;
   choosingRef.current = choosing;
 
-  const allowed = isNavAllowed(screen);
+  const postgameAllowed = usePostgameVoiceAllowed();
+  const allowed = isNavAllowed(screen) ||
+    (screen === 6 && postgameAllowed);
   const active = enabled && allowed && browserSupportsSpeechRecognition;
 
   // Registers interest rather than driving the recognizer directly — see micOwner.js. Calling
@@ -102,6 +118,20 @@ function VoiceNav() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
+  useEffect(() => {
+    return watchMicSuspension(suspended => {
+      clearTimeout(settleRef.current);
+      clearTimeout(idleResetRef.current);
+      transcriptRef.current = '';
+
+      if (!suspended && active) {
+        resetTranscript();
+        setHeard('');
+        setNoMatch(false);
+      }
+    });
+  }, [active, resetTranscript]);
+
   const navigate = useCallback((intent) => {
     setScreen(intent.screen);
     // The sidenav sets both; authCallback replays the hash on reload, so skipping it would make a
@@ -110,6 +140,7 @@ function VoiceNav() {
   }, [setScreen]);
 
   const runIntent = useCallback((intent) => {
+    if (isMicSuspended() || practiceOwnsVoice()) return;
     if (intent.ambiguous) {
       // Several controls share this label. Number them on screen and take the next word as the
       // pick — a bare "two" is accepted, so answering never depends on the recognizer keeping two
@@ -159,7 +190,12 @@ function VoiceNav() {
   }, [navigate]);
 
   useEffect(() => {
-    if (!active || !transcript) return;
+    if (
+      !active ||
+      !transcript ||
+      isMicSuspended() ||
+      practiceOwnsVoice()
+    ) return;
     setHeard(transcript.split(' ').slice(-6).join(' '));
 
     // What is listened for depends on what is outstanding:
@@ -179,6 +215,18 @@ function VoiceNav() {
         return { match: matchIntent(text, tier), tiers: [tier] };
       }
       const registered = getRegisteredIntents();
+
+      if (screen === 6 && postgameAllowed) {
+        const postgameIntents = registered.filter(
+          intent => intent.id.startsWith("postgame.")
+        );
+
+        return {
+          match: matchIntent(text, postgameIntents),
+          tiers: [postgameIntents]
+        };
+      }
+
       const controls = getScreenControls();
       return {
         match: matchTiered(text, registered, controls),
@@ -187,6 +235,7 @@ function VoiceNav() {
     }
 
     function commit(intent) {
+      if (isMicSuspended() || practiceOwnsVoice()) return;
       const now = Date.now();
       // Interim results re-deliver the same tail repeatedly. Suppress a repeat of the command just
       // run — but only that one. Blocking a *different* command inside a fixed window is what used
@@ -261,14 +310,21 @@ function VoiceNav() {
     }
     commit(match.intent);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transcript, active, pending, choosing, runIntent]);
+  }, [
+    transcript, active, pending, choosing,
+    runIntent, screen, postgameAllowed
+  ]);
 
   useEffect(() => () => clearTimeout(settleRef.current), []);
 
   // Trim the accumulated transcript, but only while nobody is talking — see MAX_TRANSCRIPT_CHARS.
   useEffect(() => {
     clearTimeout(idleResetRef.current);
-    if (!active || transcript.length < MAX_TRANSCRIPT_CHARS) return;
+    if (
+      !active ||
+      isMicSuspended() ||
+      transcript.length < MAX_TRANSCRIPT_CHARS
+    ) return;
     idleResetRef.current = setTimeout(() => resetTranscript(), IDLE_RESET_MS);
     return () => clearTimeout(idleResetRef.current);
   }, [transcript, active, resetTranscript]);

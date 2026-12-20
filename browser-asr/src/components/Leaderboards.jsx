@@ -1,371 +1,420 @@
 import "../styles/Leaderboards.css";
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { useRecoilValue } from "recoil";
-import {
-    Tooltip,
-} from 'react-tippy';
-import {
-    URLS,
-    PROFILE
-} from "../store";
-import { useAlert } from 'react-alert';
-import axios from 'axios';
-import LeaderboardMenu from './LeaderboardMenu.jsx';
+import { URLS } from "../store";
+import axios from "axios";
+import firebase from "firebase";
 
-// ASSETS
-// import EmojiEventsIcon from '@material-ui/icons/EmojiEvents';
-import LoopIcon from '@material-ui/icons/Loop';
-import ArchiveIcon from '@material-ui/icons/Archive';
-import ArrowBackIcon from '@material-ui/icons/ArrowBack';
+const CATEGORIES = [
+    ["recording", "Recording"],
+    ["gameplay", "Gameplay"],
+    ["overall", "Overall"]
+];
 
+const PERIODS = [
+    ["monthly", "Monthly"],
+    ["alltime", "All-Time"]
+];
 
-// single user card
-function User(props) {
-    return (
-        <div class="leaderboards-board-user-wrapper">
-            <div class="leaderboards-board-user-rank">
-                {props.rank}
-            </div>
-            <div class="leaderboards-board-user-name">
-                {props.username}
-            </div>
-            <div class="leaderboards-board-user-rating">
-                <Tooltip
-                    // options
-                    title="Score"
-                    position="top"
-                    trigger="mouseenter"
-                    unmountHTMLWhenHide="true"
-                >
-                    {props.rating}
-                </Tooltip>
-            </div>
-        </div>
-    );
-}
+const MONTHS = {
+    Jan: "January",
+    Feb: "February",
+    Mar: "March",
+    Apr: "April",
+    May: "May",
+    Jun: "June",
+    Jul: "July",
+    Aug: "August",
+    Sep: "September",
+    Oct: "October",
+    Nov: "November",
+    Dec: "December"
+};
 
+const DESCRIPTIONS = {
+    recording: "Points earned from approved question recordings.",
+    gameplay: "Points earned from playing trivia games.",
+    overall: "Recording points + Gameplay points."
+};
 
-// topic card
-function Topic(props) {
-    return (
-        <div className={"leaderboards-topic-wrapper" + (props.topic === props.self ? " leaderboards-topic-wrapper-selected" : "")}
-            onClick={() => { props.setTopic(props.self) }}
-        >
-            <div class="leaderboards-topic-name">
-                {props.name}
-            </div>
+async function authenticatedGet(url, params = {}) {
+    const user = firebase.auth().currentUser;
 
-
-            <div>
-                {props.rank <= 0 &&
-                    <Tooltip
-                        // options
-                        title="Not on leaderboard"
-                        position="top"
-                        trigger="mouseenter"
-                        unmountHTMLWhenHide="true"
-                    >
-                        --
-                    </Tooltip>
-                }
-                {props.rank > 0 &&
-                    <Tooltip
-                        // options
-                        title="Your rank"
-                        position="top"
-                        trigger="mouseenter"
-                        unmountHTMLWhenHide="true"
-                    >
-                        #{props.rank}
-                    </Tooltip>
-                }
-
-            </div>
-        </div>
-    )
-}
-
-//leaderboards hook
-function Leaderboards() {
-    const urls = useRecoilValue(URLS);
-    const profile = useRecoilValue(PROFILE);
-    const alert = useAlert();
-
-    const [topic, setTopic] = useState("all");
-    const [screen, setScreen] = useState("loading");
-    const [selectedYear, setSelectedYear] = useState(null);
-    const [selectedMonth, setSelectedMonth] = useState(null);
-
-    const [archiveSummary, setArchiveSummary] = useState([]);
-
-    // Score leaderboards
-    const [leaderboards, setLeaderboards] = useState([]);
-    const [leaderboardEmpty, setLeaderboardEmpty] = useState(false);
-    const [rank, setRank] = useState(-1);
-
-    // Recording leaderboards
-    const [recordingLeaderboards, setRecordingLeaderboards] = useState([]);
-    const [recordingEmpty, setRecordingEmpty] = useState(false);
-    const [recordingRank, setRecordingRank] = useState(-1);
-    
-    // Get current month
-    const months = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-
-    const screenRef = useRef(screen);
-    screenRef.current = screen;
-    const updateLeaderboards = useCallback(() => {
-        const TO = setTimeout(() => {
-            if (screenRef.current === "loading") {
-                setScreen("home");
-                setSelectedMonth(null);
-                setSelectedYear(null);
-                alert.error("Failed to get leaderboards");
-            }
-        }, 5000);
-    
-        if(topic === "all") {
-            setScreen("loading");
-
-            let gameplayUrl = urls['dataflow'] + '/leaderboard';
-            if (selectedMonth && selectedYear) {
-                gameplayUrl += '/archive/' + selectedYear + '/' + selectedMonth;
-            }
-
-            axios.get(gameplayUrl)
-                .then(function (response) {
-                    setLeaderboards(response.data.results);
-                    setScreen("home");
-                    clearTimeout(TO);
-    
-                    let rank1 = -1;
-                    for(let i = 0; i < response.data.results.length; i++) {
-                        if(response.data.results[i].userId === profile._id) {
-                            rank1 = i;
-                        }
-                    }
-                    setRank(rank1+1);
-                })
-                .catch(function () {
-                    // No data for this view (e.g. missing monthly archive) — show empty, not "Failed"
-                    setLeaderboards([]);
-                    setScreen("home");
-                    clearTimeout(TO);
-                });
-        } else if(topic === "recording") {
-            setScreen("loading");
-
-            let audioUrl = urls['dataflow'] + '/leaderboard/audio';
-            if (selectedMonth && selectedYear) {
-                audioUrl += '/archive/' + selectedYear + '/' + selectedMonth;
-            }
-
-            axios.get(audioUrl)
-                .then(function (response) {
-                    setRecordingLeaderboards(response.data.results);
-                    setScreen("home");
-                    clearTimeout(TO);
-    
-                    let rank1 = -1;
-                    for(let i = 0; i < response.data.results.length; i++) {
-                        if(response.data.results[i].userId === profile._id) {
-                            rank1 = i;
-                        }
-                    }
-                    setRecordingRank(rank1+1);
-                })
-                .catch(function () {
-                    // No data for this view (e.g. missing monthly archive) — show empty, not "Failed"
-                    setRecordingLeaderboards([]);
-                    setScreen("home");
-                    clearTimeout(TO);
-                });
-        }
-    }, [alert, profile._id, topic, urls, selectedMonth, selectedYear]);
-
-    useEffect(() => {
-        const TO = setTimeout(() => {
-            if (screenRef.current === "loading") {
-                setScreen("home");
-                alert.error("Failed to get leaderboards");
-            }
-        }, 5000);
-
-        setScreen("loading");
-
-        let gameplayUrl = urls['dataflow'] + '/leaderboard';
-        let audioUrl = urls['dataflow'] + '/leaderboard/audio';
-        if (selectedMonth && selectedYear) {
-            gameplayUrl += '/archive/' + selectedYear + '/' + selectedMonth;
-            audioUrl += '/archive/' + selectedYear + '/' + selectedMonth;
-        }
-        const gameplayLeaderboard = axios.get(gameplayUrl)
-            .then(function (response) {
-                setLeaderboards(response.data.results);
-
-                let rank1 = -1;
-                for(let i = 0; i < response.data.results.length; i++) {
-                    if(response.data.results[i].userId === profile._id) {
-                        rank1 = i;
-                    }
-                }
-                setRank(rank1+1);
-            })
-            .catch(function () { setLeaderboards([]); });
-        const audioLeaderboard = axios.get(audioUrl)
-            .then(function (response) {
-                setRecordingLeaderboards(response.data.results);
-
-                let rank1 = -1;
-                for(let i = 0; i < response.data.results.length; i++) {
-                    if(response.data.results[i].userId === profile._id) {
-                        rank1 = i;
-                    }
-                }
-                setRecordingRank(rank1+1);
-            })
-            .catch(function () { setRecordingLeaderboards([]); });
-
-        const archiveSummaryPromise = axios.get(urls['dataflow'] + '/leaderboard/archive/summary')
-            .then(function (response) {
-                setArchiveSummary(response.data.summary);
-            })
-            .catch(function () {});
-
-        // .finally so a failed/empty request still resolves the screen instead of the 5s "Failed" timeout
-        Promise.all([gameplayLeaderboard, audioLeaderboard, archiveSummaryPromise]).finally(() => {
-            setScreen("home");
-            clearTimeout(TO);
-        });
-    }, [alert, profile._id, urls, selectedMonth, selectedYear]);
-
-    useEffect(() => {
-        updateLeaderboards();
-    }, [topic, updateLeaderboards]);
-
-    useEffect(() => {
-        setRecordingEmpty(recordingLeaderboards.length === 0);
-    }, [recordingLeaderboards]);
-
-    useEffect(() => {
-        setLeaderboardEmpty(leaderboards.length === 0);
-    }, [leaderboards]);
-
-    if (screen === "home") {
-        const leaderboardArr = []; // rank, username, points
-        const recordingLeaderboardArr = [];
-
-        for(let i = 0; i < leaderboards.length; i++) {
-            leaderboardArr.push([i+1, leaderboards[i].username, leaderboards[i].score]);
-        }
-        for(let i = 0; i < recordingLeaderboards.length; i++) {
-            recordingLeaderboardArr.push([i+1, recordingLeaderboards[i].username, recordingLeaderboards[i].score]);
-
-        }
-
-        return (
-            <div class="leaderboards-content-wrapper">
-                {selectedMonth && selectedYear && <div onClick={() => {setScreen("archives");}} aria-label="Back" title="Back" class="leaderboards-go-back-btn"><ArrowBackIcon/></div>}
-                {topic === "all" &&
-                    <div class="leaderboards-board-wrapper">
-                        <div class="leaderboards-board-title">
-                            Top scorers ({selectedMonth && selectedYear ? selectedMonth + " " + selectedYear : months[new Date().getMonth()]})
-                            <div onClick={updateLeaderboards} aria-label="Refresh" title="Refresh" class="leaderboards-update-btn leaderboards-update-btn-hvr-rotate">
-                                <LoopIcon style={{ color: "white", height: "2.5rem" }} />
-                            </div>
-                        </div>
-                        <div class="leaderboards-board-content-wrapper-wrapper">
-                            <div class="leaderboards-board-content-wrapper">
-                                {leaderboardEmpty &&
-                                    <div class="leaderboards-board-empty">
-                                        Hmm, no one has played in a while...
-                                    </div>
-                                }
-                                {!leaderboardEmpty &&
-                                    leaderboardArr.map(([rank1, uname, pts]) => (
-                                        <User rank={rank1.toString()} rating={pts} username={uname} key={rank1+200}/>
-                                    ))
-                                }
-
-                            </div>
-                        </div>
-                    </div>
-                }
-                {topic === "recording" &&
-                    <div class="leaderboards-board-wrapper">
-                        <div class="leaderboards-board-title">
-                            Top recorders ({selectedMonth && selectedYear ? selectedMonth + " " + selectedYear : months[new Date().getMonth()]})
-                            <div onClick={updateLeaderboards} aria-label="Refresh" title="Refresh" class="leaderboards-update-btn leaderboards-update-btn-hvr-rotate">
-                                <LoopIcon style={{ color: "white", height: "2.5rem" }} />
-                            </div>
-                        </div>
-                        <div class="leaderboards-board-content-wrapper-wrapper">
-                            <div class="leaderboards-board-content-wrapper">
-                                {recordingEmpty &&
-                                    <div class="leaderboards-board-empty">
-                                        Hmm, no one has played in a while...
-                                    </div>
-                                }
-                                {!recordingEmpty &&
-                                    recordingLeaderboardArr.map(([rank1, uname, pts]) => (
-                                        <User rank={rank1.toString()} rating={pts} username={uname} key={rank1}/>
-                                    ))
-                                }
-
-                            </div>
-                        </div>
-                    </div>
-                }
-                <div class="leaderboards-topics-content-wrapper">
-                    <div class="leaderboards-topics-title">
-                        Your ranking
-                    </div>
-                    <div class="leaderboards-topics-title-divider"></div>
-                    <div class="leaderboards-topic-list-wrapper">
-                        <Topic name="Overall" rank={(rank > 0 ? rank.toString() : "--")} self={"all"} topic={topic} setTopic={setTopic} />
-                        <Topic name="Recording" rank={(recordingRank > 0 ? recordingRank.toString() : "--")} self={"recording"} topic={topic} setTopic={setTopic} />
-                    </div>
-                    {(!selectedMonth || !selectedYear) && <div class="leaderboards-archive-btn" onClick={() => {setScreen("archives");}}>
-                        <ArchiveIcon/> View Older Leaderboards
-                    </div>}
-                </div>
-            </div>
-        );
-    } else if (screen === "archives") {
-        return (
-            <div class="leaderboards-content-wrapper">
-                <div
-                    onClick={() => {setScreen("home"); setSelectedYear(null); setSelectedMonth(null);}}
-                    aria-label="Back"
-                    title="Back"
-                    class="leaderboards-go-back-btn"
-                >
-                    <ArrowBackIcon/>
-                </div>
-                {/* <LeaderboardMenu years={[
-                    [2022, ["May", "Apr", "Mar", "Feb", "Jan"]],
-                    [2021, ["Dec", "Nov", "Oct", "Sep", "Aug", "Jul", "Jun", "May", "Apr", "Mar", "Feb", "Jan"]],
-                    [2020, ["Dec", "Nov", "Oct", "Sep", "Aug", "Jul", "Jun", "May", "Apr", "Mar", "Feb", "Jan"]],
-                    [2019, ["Dec", "Nov", "Oct", "Sep", "Aug", "Jul", "Jun", "May", "Apr", "Mar", "Feb", "Jan"]],
-                    [2018, ["Dec", "Nov", "Oct", "Sep", "Aug", "Jul", "Jun", "May", "Apr", "Mar", "Feb", "Jan"]],
-                    [2017, ["Dec", "Nov", "Oct", "Sep", "Aug", "Jul", "Jun", "May", "Apr", "Mar", "Feb", "Jan"]],
-                    [2016, ["Dec", "Nov", "Oct", "Sep", "Aug", "Jul", "Jun", "May", "Apr", "Mar", "Feb", "Jan"]]
-                ]} yearCallback={setSelectedYear} monthCallback={setSelectedMonth}/> */}
-                <LeaderboardMenu 
-                    years={archiveSummary}
-                    setBoardCallback={(year, month) => {setScreen("home"); setSelectedYear(year); setSelectedMonth(month);}}
-                />
-            </div>
-        );
-    } else if (screen === "loading") {
-        return (
-            <div class="leaderboards-content-wrapper">
-                <div class="leaderboards-loading-wrapper">
-                    Loading, please wait...
-                </div>
-            </div>
-        )
+    if (!user) {
+        throw new Error("Please sign in.");
     }
 
+    const token = await user.getIdToken();
+
+    return axios.get(url, {
+        params,
+        headers: {
+            Authorization: token
+        },
+        timeout: 15000
+    });
+}
+
+function Leaderboards() {
+    const urls = useRecoilValue(URLS);
+
+    const [category, setCategory] = useState("recording");
+    const [period, setPeriod] = useState("monthly");
+    const [selectedMonth, setSelectedMonth] = useState("");
+    const [archives, setArchives] = useState([]);
+    const [archiveError, setArchiveError] = useState("");
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+    const [refresh, setRefresh] = useState(0);
+
+    const dataflow = urls["dataflow"];
+
+    useEffect(() => {
+        let active = true;
+
+        authenticatedGet(
+            dataflow + "/leaderboard/archive/summary"
+        )
+            .then(response => {
+                if (active) {
+                    setArchives(response.data.summary || []);
+                    setArchiveError("");
+                }
+            })
+            .catch(() => {
+                if (active) {
+                    setArchiveError(
+                        "Unable to load older months."
+                    );
+                }
+            });
+
+        return () => {
+            active = false;
+        };
+    }, [dataflow, refresh]);
+
+    useEffect(() => {
+        let active = true;
+
+        setLoading(true);
+        setError("");
+        setData(null);
+
+        const params = {
+            category,
+            period,
+            size: 10
+        };
+
+        if (period === "monthly" && selectedMonth) {
+            const [year, month] = selectedMonth.split("-");
+
+            params.year = Number(year);
+            params.month = month;
+        }
+
+        authenticatedGet(
+            dataflow + "/leaderboard/unified",
+            params
+        )
+            .then(response => {
+                if (active) {
+                    setData(response.data);
+                }
+            })
+            .catch(() => {
+                if (active) {
+                    setError(
+                        "Unable to load the leaderboard. Please try again."
+                    );
+                }
+            })
+            .finally(() => {
+                if (active) {
+                    setLoading(false);
+                }
+            });
+
+        return () => {
+            active = false;
+        };
+    }, [
+        dataflow,
+        category,
+        period,
+        selectedMonth,
+        refresh
+    ]);
+
+    const own = data?.ownResult;
+    const results = data?.results || [];
+
+    const title = CATEGORIES.find(
+        item => item[0] === category
+    )[1];
+
+    const periodTitle = period === "alltime"
+        ? "All-Time"
+        : data
+            ? `${MONTHS[data.month] || data.month} ${data.year}`
+            : "Monthly";
+
+    function changePeriod(value) {
+        setPeriod(value);
+        setSelectedMonth("");
+    }
+
+    return (
+        <div className="unified-leaderboard">
+
+            <div
+                className="unified-category-tabs"
+                aria-label="Leaderboard category"
+            >
+                {CATEGORIES.map(([value, label]) => (
+                    <button
+                        key={value}
+                        type="button"
+                        aria-pressed={category === value}
+                        className={
+                            "unified-tab " +
+                            (category === value ? "selected" : "")
+                        }
+                        onClick={() => setCategory(value)}
+                    >
+                        {label}
+                    </button>
+                ))}
+            </div>
+
+            <p className="unified-description">
+                {DESCRIPTIONS[category]}
+            </p>
+
+            <div className="unified-toolbar">
+
+                <div
+                    className="unified-period-tabs"
+                    aria-label="Leaderboard period"
+                >
+                    {PERIODS.map(([value, label]) => (
+                        <button
+                            key={value}
+                            type="button"
+                            aria-pressed={period === value}
+                            className={
+                                "unified-tab " +
+                                (period === value ? "selected" : "")
+                            }
+                            onClick={() => changePeriod(value)}
+                        >
+                            {label}
+                        </button>
+                    ))}
+                </div>
+
+                {period === "monthly" && (
+                    <select
+                        aria-label="Select leaderboard month"
+                        className="unified-month-select"
+                        value={selectedMonth}
+                        onChange={event =>
+                            setSelectedMonth(event.target.value)
+                        }
+                    >
+                        <option value="">Current month</option>
+
+                        {archives.map(([year, months]) => (
+                            <optgroup key={year} label={year}>
+                                {months.map(month => (
+                                    <option
+                                        key={`${year}-${month}`}
+                                        value={`${year}-${month}`}
+                                    >
+                                        {MONTHS[month] || month} {year}
+                                    </option>
+                                ))}
+                            </optgroup>
+                        ))}
+                    </select>
+                )}
+
+                <button
+                    type="button"
+                    className="unified-refresh"
+                    onClick={() => setRefresh(value => value + 1)}
+                    disabled={loading}
+                >
+                    Refresh
+                </button>
+            </div>
+
+            {archiveError && period === "monthly" && (
+                <p className="unified-note">{archiveError}</p>
+            )}
+
+            <div className="unified-personal">
+
+                <div className="unified-stat">
+                    <span>Your points</span>
+                    <strong>
+                        {loading || !own ? "—" : own.score}
+                    </strong>
+                </div>
+
+                <div className="unified-stat">
+                    <span>Your rank</span>
+                    <strong>
+                        {loading || !own
+                            ? "—"
+                            : own.rank
+                                ? `#${own.rank}`
+                                : "Unranked"}
+                    </strong>
+                </div>
+
+                <div className="unified-stat">
+                    <span>Ranked participants</span>
+                    <strong>
+                        {data ? data.totalRanked : "—"}
+                    </strong>
+                </div>
+
+            </div>
+
+            {category === "recording" && own && !loading && (
+                <div className="unified-breakdown">
+                    Recorded: <b>{own.recordedCount ?? "—"}</b>
+                    {" · "}
+                    Approved: <b>{own.approvedRecordingCount ?? "—"}</b>
+                    {" · "}
+                    Pending: <b>{own.pendingRecordingCount ?? "—"}</b>
+                    {" · "}
+                    Rejected: <b>{own.rejectedRecordingCount ?? "—"}</b>
+                </div>
+            )}
+
+            {category === "overall" && own && !loading && (
+                <div className="unified-breakdown">
+                    Recording: <b>{own.recordingScore}</b>
+                    {" + "}
+                    Gameplay: <b>{own.gameplayScore}</b>
+                    {" = "}
+                    Overall: <b>{own.overallScore}</b>
+                </div>
+            )}
+
+            <div className="unified-board">
+
+                <h3>{title} leaderboard — {periodTitle}</h3>
+
+                {loading && (
+                    <p className="unified-status">
+                        Loading leaderboard...
+                    </p>
+                )}
+
+                {!loading && error && (
+                    <div className="unified-status" role="alert">
+                        {error}
+                        <button
+                            type="button"
+                            onClick={() =>
+                                setRefresh(value => value + 1)
+                            }
+                        >
+                            Try again
+                        </button>
+                    </div>
+                )}
+
+                {!loading && !error && results.length === 0 && (
+                    <p className="unified-status">
+                        No participants have positive points
+                        in this category and period yet.
+                    </p>
+                )}
+
+                {!loading && !error && results.length > 0 && (
+                    <table className="unified-table">
+                        <thead>
+                            <tr>
+                                <th>Rank</th>
+                                <th>Participant</th>
+                                {category === "recording" && (
+                                    <>
+                                        <th>Recorded</th>
+                                        <th>Approved</th>
+                                        <th aria-label="Good narration ratings"
+                                            title="Good narration ratings">
+                                            👍
+                                        </th>
+                                        <th aria-label="Poor narration ratings"
+                                            title="Poor narration ratings">
+                                            👎
+                                        </th>
+                                    </>
+                                )}
+                                <th>Points</th>
+                            </tr>
+                        </thead>
+
+                        <tbody>
+                            {results.map(row => (
+                                <tr
+                                    key={row.userId}
+                                    className={
+                                        row.userId === own?.userId
+                                            ? "unified-own-row"
+                                            : ""
+                                    }
+                                >
+                                    <td>#{row.rank}</td>
+                                    <td>
+                                        {row.username}
+                                        {row.userId === own?.userId
+                                            ? " (You)"
+                                            : ""}
+                                    </td>
+                                    {category === "recording" && (
+                                        <>
+                                            <td>{row.recordedCount ?? "—"}</td>
+                                            <td>{row.approvedRecordingCount ?? "—"}</td>
+                                            <td>{row.positiveRatingCount ?? "—"}</td>
+                                            <td>{row.negativeRatingCount ?? "—"}</td>
+                                        </>
+                                    )}
+                                    <td>{row.score}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                )}
+
+            </div>
+
+            {category === "recording" && (
+                <p className="unified-note">
+                    Recording counts reflect available submission history.
+                    Monthly counts are based on the original submission date
+                    and current review status. Only approved recordings earn
+                    recording points. Thumbs-up and thumbs-down show
+                    quality votes on approved narrations submitted in
+                    the selected period. Votes do not affect points.
+                </p>
+            )}
+
+            {period === "alltime" && (
+                <p className="unified-note">
+                    All-Time rankings reflect available historical
+                    leaderboard records and current points.
+                </p>
+            )}
+
+        </div>
+    );
 }
 
 export default Leaderboards;

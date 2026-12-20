@@ -1,3 +1,5 @@
+// JEOPARDY_FRONTEND_FORMAT_V1
+import { normalizeQuestionFormat } from "../triviaModes";
 import "../styles/Lobby.css";
 import { useState, useEffect, useReducer } from "react";
 import PersonIcon from '@material-ui/icons/Person';
@@ -97,7 +99,16 @@ function StandardLobby() {
                 'questions_num': data['questions_num'],
                 'gap_time': data['gap_time'],
                 'post_buzz_time': data['post_buzz_time'],
-                'question_mode': data['question_mode'] || 'text',
+                'question_mode': data['question_mode'] || 'audio_trivia',
+                'question_format': normalizeQuestionFormat(data['question_format']),
+                'reader_mode': data['reader_mode'] === 'human'
+                    ? 'human' : 'tts',
+                'question_category': data['question_category'] || 'any',
+                'audio_category': data['audio_category']
+                    || data['question_category']
+                    || 'any',
+                'text_category': data['text_category'] || 'any',
+                'spoken_feedback': data['spoken_feedback'] === true,
             });
             setLobbyCode(data['code']);
         };

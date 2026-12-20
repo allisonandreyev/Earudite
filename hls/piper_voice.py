@@ -65,8 +65,75 @@ def _espeak_data_dir() -> str:
 
 
 def load_voice():
-    """Return a loaded PiperVoice. Raises with a readable reason if it can't."""
+    """Load Piper with bounded CPU resources."""
+    import json
+    import onnxruntime as ort
+
     from piper import PiperVoice
+    from piper.config import PiperConfig
+
     path = model_path()
     ensure_model(path)
-    return PiperVoice.load(str(path), espeak_data_dir=_espeak_data_dir())
+
+    # Respect the CPUs available to this process.
+    if hasattr(os, "sched_getaffinity"):
+        available_cpus = len(os.sched_getaffinity(0))
+    else:
+        available_cpus = os.cpu_count() or 1
+
+    try:
+        requested_threads = int(
+            os.environ.get("PIPER_NUM_THREADS", "2")
+        )
+    except ValueError:
+        requested_threads = 2
+
+    threads = max(
+        1,
+        min(requested_threads, available_cpus)
+    )
+
+    options = ort.SessionOptions()
+
+    options.intra_op_num_threads = threads
+    options.inter_op_num_threads = 1
+
+    options.execution_mode = (
+        ort.ExecutionMode.ORT_SEQUENTIAL
+    )
+
+    options.add_session_config_entry(
+        "session.intra_op.allow_spinning", "0"
+    )
+
+    options.add_session_config_entry(
+        "session.inter_op.allow_spinning", "0"
+    )
+
+    config_path = path.with_suffix(".onnx.json")
+
+    with config_path.open(
+        "r", encoding="utf-8"
+    ) as config_file:
+        config = PiperConfig.from_dict(
+            json.load(config_file)
+        )
+
+    session = ort.InferenceSession(
+        str(path),
+        sess_options=options,
+        providers=["CPUExecutionProvider"]
+    )
+
+    print(
+        f"[Piper] CPU threads: {threads}; "
+        f"available CPUs: {available_cpus}",
+        flush=True
+    )
+
+    return PiperVoice(
+        config=config,
+        session=session,
+        espeak_data_dir=Path(_espeak_data_dir()),
+        download_dir=Path.cwd()
+    )
