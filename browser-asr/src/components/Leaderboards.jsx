@@ -1,9 +1,13 @@
 import "../styles/Leaderboards.css";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useRecoilValue } from "recoil";
-import { URLS } from "../store";
+import { URLS, PROFILE } from "../store";
 import axios from "axios";
 import firebase from "firebase";
+import { canSeeQuestionQuality } from "../featureFlags";
+import ThumbUpIcon from '@material-ui/icons/ThumbUp';
+import ThumbDownIcon from '@material-ui/icons/ThumbDown';
+import StarIcon from '@material-ui/icons/Star';
 
 const CATEGORIES = [
     ["recording", "Recording"],
@@ -55,8 +59,136 @@ async function authenticatedGet(url, params = {}) {
     });
 }
 
+// Question Quality board (unreleased: admins only, see featureFlags.js; the backend route is
+// admin-only on its own). Questions ranked by quizzr-server/question_quality.py.
+function QuestionQualityBoard({ dataflow }) {
+    const [rows, setRows] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+    const [refresh, setRefresh] = useState(0);
+    const [open, setOpen] = useState(null);
+
+    useEffect(() => {
+        let active = true;
+        setLoading(true);
+        setError("");
+        authenticatedGet(dataflow + "/leaderboard/questions", { size: 50, minPlays: 1 })
+            .then(response => {
+                if (active) setRows(response.data.results || []);
+            })
+            .catch(err => {
+                if (!active) return;
+                setRows([]);
+                setError(err?.response?.status === 403
+                    ? "The question leaderboard is admin-only for now."
+                    : "Unable to load the question leaderboard.");
+            })
+            .finally(() => {
+                if (active) setLoading(false);
+            });
+        return () => {
+            active = false;
+        };
+    }, [dataflow, refresh]);
+
+    const pct = x => (x === null || x === undefined ? "—" : Math.round(x * 100) + "%");
+
+    return (
+        <div className="unified-board">
+            <h3>Question quality — All-Time</h3>
+            <button
+                type="button"
+                className="unified-refresh"
+                onClick={() => setRefresh(value => value + 1)}
+                disabled={loading}
+            >
+                Refresh
+            </button>
+
+            {loading && <p className="unified-status">Loading question leaderboard...</p>}
+            {!loading && error && <p className="unified-status" role="alert">{error}</p>}
+            {!loading && !error && rows.length === 0 && (
+                <p className="unified-status">
+                    No question stats yet. They build up as games finish and players rate questions.
+                </p>
+            )}
+
+            {!loading && !error && rows.length > 0 && (
+                <table className="unified-table">
+                    <thead>
+                        <tr>
+                            <th>Rank</th>
+                            <th>Answer</th>
+                            <th>Plays</th>
+                            <th>Rating</th>
+                            <th>Recorded by</th>
+                            <th>Score</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows.map(q => (
+                            <Fragment key={q.qb_id}>
+                                <tr
+                                    onClick={() => setOpen(open === q.qb_id ? null : q.qb_id)}
+                                    style={{ cursor: "pointer" }}
+                                    title={
+                                        "Rating " + pct(q.components?.rating) +
+                                        " · Balance " + pct(q.components?.balance) +
+                                        " · Pyramidality " + pct(q.components?.pyramid) +
+                                        " · Clarity " + pct(q.components?.clarity)
+                                    }
+                                >
+                                    <td>#{q.rank}</td>
+                                    <td>
+                                        {q.answer || "(no answer)"}
+                                        <div className="unified-note" style={{ margin: 0 }}>
+                                            {[q.category, q.difficulty].filter(Boolean).join(" · ")}
+                                        </div>
+                                    </td>
+                                    <td>{q.plays}</td>
+                                    <td>
+                                        {q.avgRating !== null && q.avgRating !== undefined
+                                            ? <span className="unified-icon-text">
+                                                <StarIcon fontSize="inherit" style={{ color: "#F5C451" }}/>
+                                                {q.avgRating} ({q.ratingCount})
+                                              </span>
+                                            : "unrated"}
+                                    </td>
+                                    <td>{q.recordedBy ? (q.recordedBy.username || "unknown user") : "—"}</td>
+                                    <td>{q.score}</td>
+                                </tr>
+                                {open === q.qb_id && (
+                                    <tr>
+                                        <td colSpan={6}>
+                                            <div>{q.transcript}</div>
+                                            <div className="unified-note">
+                                                Rating {pct(q.components?.rating)}
+                                                {" · "}Balance {pct(q.components?.balance)}
+                                                {" · "}Pyramidality {pct(q.components?.pyramid)}
+                                                {" · "}Clarity {pct(q.components?.clarity)}
+                                                {" · "}Answered correctly in {pct(q.conversionRate)} of plays
+                                                {q.avgCorrectBuzzPos !== null && q.avgCorrectBuzzPos !== undefined &&
+                                                    <> · correct buzzes on average {pct(q.avgCorrectBuzzPos)} of the way through</>}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                )}
+                            </Fragment>
+                        ))}
+                    </tbody>
+                </table>
+            )}
+        </div>
+    );
+}
+
 function Leaderboards() {
     const urls = useRecoilValue(URLS);
+    const profile = useRecoilValue(PROFILE);
+    const showQuestions = canSeeQuestionQuality(profile);
+    const categories = showQuestions
+        ? [...CATEGORIES, ["questions", "Question Quality"]]
+        : CATEGORIES;
 
     const [category, setCategory] = useState("recording");
     const [period, setPeriod] = useState("monthly");
@@ -97,6 +229,8 @@ function Leaderboards() {
 
     useEffect(() => {
         let active = true;
+
+        if (category === "questions") return;
 
         setLoading(true);
         setError("");
@@ -151,7 +285,7 @@ function Leaderboards() {
     const own = data?.ownResult;
     const results = data?.results || [];
 
-    const title = CATEGORIES.find(
+    const title = categories.find(
         item => item[0] === category
     )[1];
 
@@ -173,7 +307,7 @@ function Leaderboards() {
                 className="unified-category-tabs"
                 aria-label="Leaderboard category"
             >
-                {CATEGORIES.map(([value, label]) => (
+                {categories.map(([value, label]) => (
                     <button
                         key={value}
                         type="button"
@@ -189,6 +323,11 @@ function Leaderboards() {
                 ))}
             </div>
 
+            {category === "questions" && (
+                <QuestionQualityBoard dataflow={dataflow}/>
+            )}
+
+            {category !== "questions" && <>
             <p className="unified-description">
                 {DESCRIPTIONS[category]}
             </p>
@@ -349,11 +488,11 @@ function Leaderboards() {
                                         <th>Approved</th>
                                         <th aria-label="Good narration ratings"
                                             title="Good narration ratings">
-                                            👍
+                                            <ThumbUpIcon fontSize="small"/>
                                         </th>
                                         <th aria-label="Poor narration ratings"
                                             title="Poor narration ratings">
-                                            👎
+                                            <ThumbDownIcon fontSize="small"/>
                                         </th>
                                     </>
                                 )}
@@ -412,6 +551,7 @@ function Leaderboards() {
                     leaderboard records and current points.
                 </p>
             )}
+            </>}
 
         </div>
     );

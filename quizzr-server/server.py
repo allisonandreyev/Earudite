@@ -10,6 +10,7 @@ import queue
 import random
 import re
 import string
+import threading
 import time
 from copy import deepcopy
 from sys import exit
@@ -41,17 +42,38 @@ from werkzeug.exceptions import abort
 from ratelimiter import RateLimiter
 from mail_lib import Mailer
 import question_categories
-import asr_noise
-import dan_judge
-import question_quality
-import qanta_text
 import rec_processing
 import soundex
 import asr_error
+import asr_noise
 import bert_matcher
+import dan_judge
+import question_quality
 import sv_util
 from sv_api import QuizzrAPISpec
 from tpm import QuizzrTPM
+import pymongo.monitoring
+
+
+class _SlowMongoLogger(pymongo.monitoring.CommandListener):
+    """Logs every MongoDB command slower than 0.3 s, so a slow page can be traced to its query."""
+
+    def started(self, event):
+        pass
+
+    def succeeded(self, event):
+        if event.duration_micros > 300_000:
+            reply = event.reply.get("cursor", {}) if isinstance(event.reply, dict) else {}
+            ns = reply.get("ns", "")
+            n = len(reply.get("firstBatch") or reply.get("nextBatch") or [])
+            logging.getLogger("server.slow_mongo").warning(
+                f"slow mongo: {event.command_name} {ns} {event.duration_micros / 1e6:.1f}s ({n} docs)")
+
+    def failed(self, event):
+        pass
+
+
+pymongo.monitoring.register(_SlowMongoLogger())
 from audio_storage import audio_exists, read_audio, delete_audio_blob
 from sv_errors import UsernameTakenError, ProfileNotFoundError, MalformedProfileError
 
@@ -1049,7 +1071,7 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         qid = request.args.get("qid")
         user_answer = request.args.get("a")
         # Optional: the speech recognizer's n-best transcripts of a spoken answer, as JSON
-        # [{"text", "conf", "words"?: [[word, p], ...]}]. Absent for typed answers.
+        # [{"text", "conf"}]. Absent for typed answers. Used only by the DAN rescue below.
         try:
             alts = json.loads(request.args.get("alts") or "null")
         except ValueError:
@@ -1099,31 +1121,21 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         min_bert = app.config.get("MIN_ANSWER_BERT_SCORE")
         if min_bert is not None:
             verdict = bert_matcher.judge(user_answer, correct_answer, question.get("transcript") or "",
-                                         app.config["MIN_ANSWER_BERT_SIMILARITY"], min_bert,
-                                         tossup=question.get("dataset") == "qanta")
+                                         app.config["MIN_ANSWER_BERT_SIMILARITY"], min_bert)
             if verdict is not None:
                 app.logger.info(f"Answer judged by BERT: qid={qid} {user_answer!r} -> {verdict}")
                 return _with_rescue(verdict["correct"], qid, user_answer, alts, question, correct_answer)
             app.logger.warning("Answer matcher model not ready; judging with string matching")
 
-        answer_similarity = fuzz.token_set_ratio(user_answer, correct_answer)
-        _debug_variable("answer_similarity", answer_similarity)
-        correct = answer_similarity >= app.config["MIN_ANSWER_SIMILARITY"]
-
-        # Fall back to Soundex so a phonetically correct answer that is misspelled or
-        # mis-transcribed ("neechee" for "Nietzsche") still scores.
-        min_phonetic = app.config.get("MIN_ANSWER_PHONETIC_SIMILARITY")
-        if not correct and min_phonetic is not None:
-            user_code = soundex.encode_phrase(user_answer)
-            correct_code = soundex.encode_phrase(correct_answer)
-            _debug_variable("user_answer_soundex", user_code)
-            _debug_variable("correct_answer_soundex", correct_code)
-            if user_code and correct_code:
-                phonetic_similarity = fuzz.token_set_ratio(user_code, correct_code)
-                _debug_variable("phonetic_similarity", phonetic_similarity)
-                correct = phonetic_similarity >= min_phonetic
-
-        return _with_rescue(correct, qid, user_answer, alts, question, correct_answer)
+        # Fall back to fuzzy string matching, then Soundex so a phonetically correct answer
+        # that is misspelled or mis-transcribed ("neechee" for "Nietzsche") still scores.
+        verdict = bert_matcher.string_judge(user_answer, correct_answer,
+                                            app.config["MIN_ANSWER_SIMILARITY"],
+                                            app.config.get("MIN_ANSWER_PHONETIC_SIMILARITY"))
+        for key, value in verdict.items():
+            if key != "correct":
+                _debug_variable(key, value)
+        return _with_rescue(verdict["correct"], qid, user_answer, alts, question, correct_answer)
 
     def _with_rescue(correct, qid, user_answer, alts, question, correct_answer):
         """Let the DAN overrule a rejection of a spoken answer (never an acceptance, never a typed
@@ -4319,15 +4331,239 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         """
         return _gen_secret_key("socket")
 
-    def _cast_rec_vote(audio_id: str, value: int):
+    # HUMAN_READING_RATINGS_V1
+
+    @app.route("/human-reading/ratings", methods=["POST"])
+    def rate_human_reading():
+        """Store authenticated feedback for a specific human reading."""
+
+        from reading_rating_tokens import verify_rating_token
+        from local_reading_ratings import (
+            authorize_rating, save_rating, RatingNotAllowed
+        )
+
+        decoded = _verify_id_token()
+
+        if not isinstance(decoded, dict) or not decoded.get("uid"):
+            abort(HTTPStatus.UNAUTHORIZED)
+
+        uid = decoded["uid"]
+
+        profile = qtpm.users.find_one(
+            {"_id": uid},
+            {
+                "username": 1,
+                "permLevel": 1,
+                "consented": 1
+            }
+        )
+
+        if (
+            not profile
+            or profile.get("permLevel") == "banned"
+            or profile.get("consented") is not True
+            or not profile.get("username")
+        ):
+            abort(HTTPStatus.FORBIDDEN)
+
+        data = request.get_json(silent=True)
+
+        if not isinstance(data, dict):
+            return {"error": "Invalid rating request"}, 400
+
+        vote = data.get("vote")
+
+        if type(vote) is not int or vote not in (-1, 1):
+            return {"error": "Invalid rating value"}, 400
+
+        try:
+            target = verify_rating_token(
+                data.get("ratingToken"),
+                profile["username"]
+            )
+        except (ValueError, TypeError):
+            return {"error": "Invalid rating authorization"}, 403
+        except RuntimeError:
+            return {"error": "Rating service unavailable"}, 503
+
+        reading_id = target["readingId"]
+
+        try:
+            authorize_rating(qtpm.database, target, uid)
+            save_rating(target, uid, vote)
+
+        except RatingNotAllowed as exc:
+            return {"error": str(exc)}, 403
+
+        except Exception as exc:
+            app.logger.error(
+                "Human reading rating storage failed: %s",
+                type(exc).__name__
+            )
+            return {"error": "Could not save rating"}, 503
+
+        return {
+            "saved": True,
+            "readingId": reading_id,
+            "vote": vote
+        }, 200
+
+
+    def _stats_qb_id(raw):
+        """qb_ids arrive as path strings; QuestionStats keys them as the game stored them (ints when numeric)."""
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return raw
+
+    @app.put("/question/<qb_id>/rating")
+    def rate_question(qb_id):
         """
-        Record the caller's +1/-1 vote on a recording. The voter is the user in the Authorization header (the
-        socket server forwards the player's own ID token). Voting the same way twice is a no-op; switching moves
-        the vote from one counter to the other.
+        Set the caller's 1–5 star rating of a question (re-rating replaces the old one). Called by the socket
+        server with the player's own ID token, since only it knows which question was just played.
         """
         uid = _verify_id_token()["uid"]
         _block_users(uid)
-        if qtpm.audio.count_documents({"_id": audio_id}, limit=1) == 0:
+        qb_id = _stats_qb_id(qb_id)
+        args = request.get_json(silent=True) or {}
+        rating = args.get("rating")
+        if not isinstance(rating, int) or isinstance(rating, bool) or not 1 <= rating <= 5:
+            return _make_err_response(
+                "Argument 'rating' must be an integer from 1 to 5",
+                "invalid_arg",
+                HTTPStatus.BAD_REQUEST,
+                ["rating"],
+                True
+            )
+        if not _find_gameplay_question(qb_id):
+            return _make_err_response(
+                f"Question with qb_id {qb_id} not found",
+                "doc_not_found",
+                HTTPStatus.NOT_FOUND,
+                [str(qb_id)],
+                True
+            )
+
+        previous = qtpm.question_ratings.find_one_and_update(
+            {"_id": f"{qb_id}:{uid}"},
+            {"$set": {"qb_id": qb_id, "userId": uid, "rating": rating, "updatedAt": datetime.utcnow()}},
+            upsert=True,
+        )
+        if previous is None:
+            inc = {"ratingSum": rating, "ratingCount": 1}
+        else:
+            inc = {"ratingSum": rating - previous["rating"]}
+        qtpm.question_stats.update_one({"_id": qb_id}, {"$inc": inc}, upsert=True)
+        return '', HTTPStatus.OK
+
+    @app.get("/leaderboard/questions")
+    def get_question_leaderboard():
+        """
+        Admin-only (not public yet): questions ranked by question_quality.quality_score, each with the user whose
+        human recording of it is best voted ("recordedBy", null if only the imported reading exists).
+
+        Query args: ``size`` (default DEFAULT_LEADERBOARD_SIZE), ``minPlays`` (default 1; rated-but-unplayed
+        questions are included when minPlays is 0).
+        """
+        uid = _verify_id_token()["uid"]
+        _block_users(uid)
+        profile = qtpm.users.find_one({"_id": uid}, {"permLevel": 1}) or {}
+        if profile.get("permLevel") != "admin":
+            abort(HTTPStatus.FORBIDDEN)
+
+        size = min(request.args.get("size", app.config["DEFAULT_LEADERBOARD_SIZE"], type=int),
+                   app.config["MAX_LEADERBOARD_SIZE"])
+        min_plays = request.args.get("minPlays", 1, type=int)
+
+        scored = []
+        for stats in qtpm.question_stats.find({"plays": {"$gte": min_plays}} if min_plays > 0 else {}):
+            row = question_quality.quality_score(stats)
+            row["qb_id"] = stats["_id"]
+            scored.append(row)
+        scored.sort(key=lambda r: (r["score"], r["plays"]), reverse=True)
+        scored = scored[:size]
+        qb_ids = [r["qb_id"] for r in scored]
+
+        questions = {q["qb_id"]: q for q in qtpm.rec_questions.find(
+            {"qb_id": {"$in": qb_ids}},
+            {"qb_id": 1, "transcript": 1, "answer": 1, "category": 1, "subcategory": 1, "difficulty": 1}
+        )}
+        for qb_id in qb_ids:  # Jeopardy and other pools that don't live in RecordedQuestions
+            if qb_id not in questions:
+                try:
+                    found = _find_gameplay_question(qb_id)
+                except Exception:
+                    found = None
+                if found:
+                    questions[qb_id] = found
+
+        best_rec = {}
+        for audio in qtpm.audio.find(
+                {"qb_id": {"$in": qb_ids}, "recType": "normal", "userId": {"$exists": True, "$ne": None}},
+                {"qb_id": 1, "userId": 1, "upvotes": 1, "downvotes": 1}):
+            current = best_rec.get(audio["qb_id"])
+            if current is None or question_quality.recording_vote_score(audio) > \
+                    question_quality.recording_vote_score(current):
+                best_rec[audio["qb_id"]] = audio
+        usernames = {u["_id"]: u.get("username") for u in qtpm.users.find(
+            {"_id": {"$in": list({a["userId"] for a in best_rec.values()})}}, {"username": 1}
+        )}
+
+        results = []
+        for row in scored:
+            question = questions.get(row["qb_id"])
+            if question is None:  # Stats for a question that has since been removed from the pool
+                continue
+            rec = best_rec.get(row["qb_id"])
+            row.update({
+                "rank": len(results) + 1,
+                "transcript": question.get("transcript", ""),
+                "answer": question.get("answer", ""),
+                "category": question.get("category"),
+                "subcategory": question.get("subcategory"),
+                "difficulty": question.get("difficulty"),
+                "recordedBy": None if rec is None else {
+                    "userId": rec["userId"],
+                    "username": usernames.get(rec["userId"]),
+                    "upvotes": rec.get("upvotes") or 0,
+                    "downvotes": rec.get("downvotes") or 0,
+                },
+            })
+            results.append(row)
+        return {"results": results, "weights": question_quality.WEIGHTS}
+
+    @app.route("/downvote/<audio_id>", methods=["PATCH"])
+    def downvote(audio_id):
+        """Downvote an audio recording."""
+        args = request.get_json()
+        uid = args["userId"]
+        if "userId" not in args:
+            return _make_err_response(
+                "Argument 'userId' is undefined",
+                "undefined_arg",
+                HTTPStatus.BAD_REQUEST,
+                log_msg=True
+            )
+
+        user = qtpm.users.find_one({"_id": uid})
+        rec_votes = user.get("recVotes") or []
+        has_voted = False
+        for i, rec_vote in enumerate(rec_votes):
+            if rec_vote["id"] == audio_id:
+                has_voted = True
+                if rec_vote["vote"] == -1:  # Avoid downvoting twice.
+                    return '', HTTPStatus.OK
+                else:
+                    qtpm.users.update_one({"_id": uid}, {"$set": {f"recVotes.{i}.vote": -1}})
+                    qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"upvotes": -1}})
+                    break
+
+        if not has_voted:
+            qtpm.users.update_one({"_id": uid}, {"$push": {"recVotes": {"id": audio_id, "vote": -1}}})
+
+        result = qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"downvotes": 1}})
+
+        if result.matched_count == 0:
             return _make_err_response(
                 f"Audio document with ID '{audio_id}' not found",
                 "doc_not_found",
@@ -4335,25 +4571,7 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 [audio_id],
                 True
             )
-
-        field = {1: "upvotes", -1: "downvotes"}
-        user = qtpm.users.find_one({"_id": uid}, {"recVotes": 1}) or {}
-        for i, rec_vote in enumerate(user.get("recVotes") or []):
-            if rec_vote.get("id") == audio_id:
-                if rec_vote.get("vote") == value:
-                    return '', HTTPStatus.OK
-                qtpm.users.update_one({"_id": uid}, {"$set": {f"recVotes.{i}.vote": value}})
-                qtpm.audio.update_one({"_id": audio_id}, {"$inc": {field[value]: 1, field[-value]: -1}})
-                return '', HTTPStatus.OK
-
-        qtpm.users.update_one({"_id": uid}, {"$push": {"recVotes": {"id": audio_id, "vote": value}}})
-        qtpm.audio.update_one({"_id": audio_id}, {"$inc": {field[value]: 1}})
         return '', HTTPStatus.OK
-
-    @app.route("/downvote/<audio_id>", methods=["PATCH"])
-    def downvote(audio_id):
-        """Downvote an audio recording."""
-        return _cast_rec_vote(audio_id, -1)
 
     @app.put("/game_results")
     def handle_game_results():
@@ -4947,16 +5165,7 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         :param audio_id: The ID of the document in the Audio collection
         :return: A response containing the VTT as an octet stream
         """
-        audio_doc = qtpm.audio.find_one({"_id": audio_id}, {"vtt": 1, "batchUUID": 1, "textOnly": 1, "qb_id": 1})
-        if audio_doc is not None and audio_doc.get("textOnly") and audio_doc.get("vtt") is None:
-            # Text-only (QANTA) questions store no VTT; build it from the transcript, one cue per
-            # sentence, so it can never drift from the text. See qanta_text.py.
-            question = qtpm.rec_questions.find_one({"qb_id": audio_doc.get("qb_id")}, {"transcript": 1})
-            if not question or not question.get("transcript"):
-                abort(HTTPStatus.NOT_FOUND)
-            response = make_response(bytes(qanta_text.build_vtt(question["transcript"]), "utf-8"))
-            response.headers["Content-Type"] = "application/octet-stream"
-            return response
+        audio_doc = qtpm.audio.find_one({"_id": audio_id}, {"vtt": 1, "batchUUID": 1})
         if audio_doc is None or audio_doc.get("vtt") is None:
             abort(HTTPStatus.NOT_FOUND)
 
@@ -5874,6 +6083,73 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         return {"results": history[start:end]}
 
 
+    # (reading _id, audioHash) -> whether validate_audio() accepted that audio. Each reading stores
+    # its WAV in the document (~2.5 MB) and Atlas can serve as little as ~0.1 MB/s, so validating on
+    # every call meant 30+ s per file inside /question/human_count (which the client polls): longer
+    # than gunicorn's worker timeout, and with one worker every other request (Start Recording,
+    # login) queued behind it. Requests now only read this cache; a reading whose audio hasn't been
+    # checked yet is treated as not eligible. A background thread downloads and checks each file
+    # once and saves the verdicts, so a restart doesn't repeat it. Audio is immutable per hash.
+    _external_audio_cache_path = os.path.join(app.instance_path, "external_audio_checks.json")
+    _external_audio_lock = threading.Lock()
+    try:
+        with open(_external_audio_cache_path) as f:
+            _external_audio_checked = {tuple(k.split("|", 1)): v for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        _external_audio_checked = {}
+
+    def _external_audio_key(reading):
+        return (str(reading.get("_id")), str(reading.get("audioHash")))
+
+    def _external_audio_valid(reading, validate_audio):
+        """Cached verdict for this reading's audio, or None if it hasn't been checked yet."""
+        return _external_audio_checked.get(_external_audio_key(reading))
+
+    def _check_external_audio(reading, validate_audio):
+        """Download and validate one reading's audio, then save the verdict. Background use only."""
+        doc = qtpm.database["ExternalHumanReadings"].find_one(
+            {"_id": reading["_id"]}, {"audioBytes": 1}
+        ) or {}
+        verdict = bool(validate_audio(dict(reading, audioBytes=doc.get("audioBytes"))))
+        with _external_audio_lock:
+            _external_audio_checked[_external_audio_key(reading)] = verdict
+            tmp = _external_audio_cache_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"|".join(k): v for k, v in _external_audio_checked.items()}, f)
+            os.replace(tmp, _external_audio_cache_path)
+        return verdict
+
+    _uncovered_counts_cache = {}  # sorted human ids -> (computed_at, counts)
+
+    def _cached_uncovered_audio_counts(human_ids, ttl=600):
+        """audita_narration_groups.count_uncovered_audio_questions scans two whole collections
+        (15+ s on a slow Atlas link); its answer only changes when recordings are approved."""
+        from audita_narration_groups import count_uncovered_audio_questions
+        key = tuple(sorted(str(qid) for qid in human_ids))
+        hit = _uncovered_counts_cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return dict(hit[1])
+        counts = count_uncovered_audio_questions(qtpm.database, human_ids)
+        _uncovered_counts_cache.clear()
+        _uncovered_counts_cache[key] = (time.time(), counts)
+        return dict(counts)
+
+    _RECORDING_CANDIDATE_FIELDS = {
+        "_id": 0, "qb_id": 1, "transcript": 1, "tokenizations": 1, "category": 1, "recDifficulty": 1
+    }
+    _rec_rows_cache = {}  # (query, projection) as JSON -> (fetched_at, rows)
+
+    def _cached_rec_question_rows(query, projection, ttl=600):
+        key = bson.json_util.dumps([query, projection], sort_keys=True)
+        hit = _rec_rows_cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return [dict(row) for row in hit[1]]
+        rows = list(qtpm.rec_questions.find(query, projection))
+        if len(_rec_rows_cache) > 50:
+            _rec_rows_cache.clear()
+        _rec_rows_cache[key] = (time.time(), rows)
+        return [dict(row) for row in rows]
+
     def _eligible_external_readings():
         """Return consistent, authorized external readings by question."""
 
@@ -5887,9 +6163,9 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
 
         for reading in qtpm.database[
             "ExternalHumanReadings"
-        ].find(eligibility_query()):
+        ].find(eligibility_query(), {"audioBytes": 0}):
 
-            if not validate_audio(reading):
+            if not _external_audio_valid(reading, validate_audio):
                 continue
 
             qid = reading["questionId"]
@@ -5919,7 +6195,20 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         return results
 
 
+    _verified_readings_cache = {}  # dataset -> (computed_at, results)
+
     def _verified_human_readings(dataset=None):
+        """Return currently eligible, approved human readings. Cached for a minute: the uncached
+        version makes ~200 database round trips (7 s on a slow Atlas link) and runs on every
+        Start Recording, human-count refresh and human-read game start."""
+        hit = _verified_readings_cache.get(dataset)
+        if hit and time.time() - hit[0] < 60:
+            return deepcopy(hit[1])
+        results = _verified_human_readings_uncached(dataset)
+        _verified_readings_cache[dataset] = (time.time(), results)
+        return deepcopy(results)
+
+    def _verified_human_readings_uncached(dataset=None):
         """Return currently eligible, approved human readings."""
 
         import hashlib
@@ -6475,15 +6764,576 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                 availability_cache["refreshing"] = False
 
 
+    def _single_clue_available():
+        """Whether the Jeopardy (Single-Clue) question bank is installed on this machine. Its files
+        live outside the repo; without them every Single-Clue request is a 404."""
+        try:
+            from jeopardy_question_bank import database_path
+            from jeopardy_gameplay import policy_path
+            return os.path.isfile(str(database_path())) and os.path.isfile(str(policy_path()))
+        except Exception:
+            return False
+
     @app.get("/question/human_count")
     def human_recorded_question_count():
-        """How many playable questions have a person's recording ("Read by a person" mode)."""
-        qb_ids = _human_recorded_qb_ids()
-        query = {"qb_id": {"$in": qb_ids}}
-        if request.args.get("dataset"):  # the lobby's question set, as for GET /question
-            query["dataset"] = request.args["dataset"]
-        count = len(qtpm.rec_questions.distinct("qb_id", query)) if qb_ids else 0
-        return {"count": count}
+        result = _human_recorded_question_count()
+        # The client hides the Single-Clue choice when this is false (triviaAvailability.js).
+        return dict(result, singleClueAvailable=_single_clue_available())
+
+    def _human_recorded_question_count():
+        with availability_lock:
+            current = availability_cache["data"]
+            age = monotonic() - availability_cache["updated"]
+
+            if current is not None and age < 300:
+
+                if (
+                    (age >= 60 or availability_cache["dirty"])
+                    and not availability_cache["refreshing"]
+                ):
+                    availability_cache["refreshing"] = True
+                    availability_cache["dirty"] = False
+
+                    Thread(
+                        target=_refresh_human_count,
+                        daemon=True
+                    ).start()
+
+                return dict(current)
+
+        result = _calculate_human_count()
+
+        with availability_lock:
+            availability_cache["data"] = result
+            availability_cache["updated"] = monotonic()
+
+        return result
+
+
+    def _pick_modality_questions(mode, batch_size):
+        """Select audio and text trivia questions independently."""
+
+        # JEOPARDY_FORMAT_SELECTION_V1
+        import jeopardy_question_bank as jeopardy_bank
+        import jeopardy_gameplay as jeopardy_gameplay
+
+        question_format = request.args.get(
+            "questionFormat", "any"
+        )
+
+        if question_format not in (
+            "any", "pyramidal", "single_clue"
+        ):
+            abort(
+                HTTPStatus.BAD_REQUEST,
+                description="Invalid question format"
+            )
+
+        reader_mode = request.args.get("readerMode", "tts")
+
+        if reader_mode not in ("human", "tts"):
+            abort(
+                HTTPStatus.BAD_REQUEST,
+                description="Invalid narration mode"
+            )
+
+        human_readings = (
+            _verified_human_readings()
+            if reader_mode == "human"
+            else {}
+        )
+
+        external_readings = (
+            _eligible_external_readings()
+            if reader_mode == "human"
+            and mode in ("text_trivia", "mixed_trivia")
+            else {}
+        )
+
+        audio_categories = {
+            "any", "geo", "name", "person",
+            "element", "pop", "sound"
+        }
+
+        text_categories = {
+            "any", "Literature", "History", "Science",
+            "Fine Arts", "Mythology", "Social Science",
+            "Philosophy", "Trash", "Geography",
+            "Religion", "Current Events"
+        }
+
+        audio_category = request.args.get(
+            "audioCategory", "any"
+        )
+
+        text_category = request.args.get(
+            "textCategory", "any"
+        )
+
+        if audio_category not in audio_categories:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid audio category")
+
+        legacy_text_categories = set(text_categories)
+
+        jeopardy_text_categories = (
+            set(jeopardy_bank.BROAD_CATEGORIES)
+            | {"any"}
+        )
+
+        if question_format == "single_clue":
+            allowed_text_categories = (
+                jeopardy_text_categories
+            )
+
+        elif question_format == "pyramidal":
+            allowed_text_categories = (
+                legacy_text_categories
+            )
+
+        else:
+            allowed_text_categories = (
+                legacy_text_categories
+                | jeopardy_text_categories
+            )
+
+        if (
+            mode != "audio_trivia"
+            and text_category not in allowed_text_categories
+        ):
+            abort(
+                HTTPStatus.BAD_REQUEST,
+                description="Invalid text category"
+            )
+
+        if batch_size < 1 or batch_size > 1000:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid batch size")
+
+        difficulty_filter = {}
+
+        difficulty_arg = request.args.get("difficultyRange")
+
+        if difficulty_arg:
+            try:
+                low, high = [
+                    int(value)
+                    for value in difficulty_arg.split(",")
+                ]
+                if low > high:
+                    raise ValueError()
+            except ValueError:
+                abort(HTTPStatus.BAD_REQUEST,
+                      description="Invalid difficulty range")
+
+            difficulty_filter["difficultyNum"] = {
+                "$gte": low,
+                "$lte": high
+            }
+
+        def sample_questions(dataset, category, count):
+
+            if count <= 0:
+                return []
+
+            query = {
+                "dataset": dataset,
+                "qb_id": {"$ne": None},
+                "transcript": {
+                    "$type": "string",
+                    "$regex": r"\S"
+                },
+                "answer": {
+                    "$type": "string",
+                    "$regex": r"\S"
+                },
+                **difficulty_filter
+            }
+
+            if reader_mode == "human":
+                query["qb_id"] = {
+                    "$in": [
+                        qid
+                        for qid, readings in human_readings.items()
+                        if any(
+                            r.get("dataset") == dataset
+                            for r in readings
+                        )
+                    ]
+                }
+
+            if category != "any":
+                query["category"] = category
+
+            if dataset == "audita":
+                query["audioUrl"] = {
+                    "$type": "string",
+                    "$regex": r"\S"
+                }
+
+            pipeline = [
+                {"$match": query},
+                {"$project": {
+                    "_id": 0,
+                    "qb_id": 1,
+                    "category": 1,
+                    "transcript": 1
+                }},
+                {"$sample": {"size": count}}
+            ]
+
+            docs = list(
+                qtpm.rec_questions.aggregate(pipeline)
+            )
+
+            results = []
+
+            for doc in docs:
+
+                result = {
+                    "qb_id": doc["qb_id"],
+                    "category": doc.get("category"),
+                    "transcript": doc["transcript"],
+                    "dataset": dataset,
+                    "modality": (
+                        "audio" if dataset == "audita"
+                        else "text"
+                    ),
+                    "audio": []
+                }
+
+                if dataset == "qanta":
+                    result["questionFormat"] = "pyramidal"
+
+                if dataset == "audita":
+
+                    recordings = list(qtpm.audio.find({
+                        "qb_id": doc["qb_id"],
+                        "source": "audita",
+                        "recType": "normal",
+                        "audioUrl": {
+                            "$type": "string",
+                            "$regex": r"\S"
+                        },
+                        "vtt": {
+                            "$type": "string",
+                            "$regex": r"\S"
+                        }
+                    }))
+
+                    if not recordings:
+                        continue
+
+                    result["audio"] = _pick_audio(
+                        recordings
+                    )
+
+                if reader_mode == "human":
+                    available_readings = [
+                        r for r in human_readings.get(
+                            doc["qb_id"], []
+                        )
+                        if r.get("dataset") == dataset
+                    ]
+
+                    if not available_readings:
+                        continue
+
+                    selected_reading = random.choice(
+                        available_readings
+                    )
+
+                    result["humanReadingId"] = str(
+                        selected_reading["_id"]
+                    )
+
+                results.append(result)
+
+            return results
+
+
+        def sample_pyramidal_questions(category, count):
+
+            if count <= 0:
+                return []
+
+            if reader_mode != "human":
+                return sample_questions(
+                    "qanta", category, count
+                )
+
+            qanta_questions = sample_questions(
+                "qanta", category, count
+            )
+
+            external_questions = []
+
+            for qid, readings in external_readings.items():
+
+                if not readings:
+                    continue
+
+                reading = random.choice(readings)
+
+                if (
+                    category != "any"
+                    and reading["category"] != category
+                ):
+                    continue
+
+                # QBASR has no verified source difficulty.
+                # Include it only when no restriction is selected.
+                if difficulty_filter:
+                    continue
+
+                external_questions.append({
+                    "qb_id": qid,
+                    "category": reading["category"],
+                    "transcript": reading["transcript"],
+                    "dataset": "qbasr",
+                    "modality": "text",
+                    "questionFormat": "pyramidal",
+                    "audio": [],
+                    "humanReadingId": str(reading["_id"])
+                })
+
+            combined = qanta_questions + external_questions
+
+            unique = {}
+
+            for question in combined:
+                unique.setdefault(
+                    question["qb_id"], question
+                )
+
+            combined = list(unique.values())
+
+            random.shuffle(combined)
+
+            return combined[:count]
+
+
+
+        def sample_single_clue_questions(category, count):
+            """Select Jeopardy clues compatible with the requested reader."""
+
+            # JEOPARDY_HUMAN_SELECTION_V1
+
+            if count <= 0:
+                return []
+
+            # Jeopardy has no calibrated difficulty values.
+
+            if difficulty_filter:
+                return []
+
+            if not jeopardy_gameplay.gameplay_enabled():
+                return []
+
+            if category not in jeopardy_text_categories:
+                return []
+
+            if reader_mode == "human":
+
+                available = _eligible_jeopardy_human_questions(
+                    category
+                )
+
+                random.shuffle(available)
+
+                return [
+                    _project_jeopardy_gameplay_question(
+                        item["question"],
+                        item["readingId"]
+                    )
+                    for item in available[:count]
+                ]
+
+            selected = []
+            excluded = set()
+
+            while len(selected) < count:
+
+                remaining = count - len(selected)
+
+                batch = (
+                    jeopardy_gameplay.sample_gameplay_questions(
+                        count=min(100, remaining),
+                        category=category,
+                        reader_mode="tts",
+                        exclude_ids=excluded,
+                        allow_exact_text=False
+                    )
+                )
+
+                if not batch:
+                    break
+
+                new_ids = 0
+
+                for question in batch:
+
+                    qid = question["qb_id"]
+
+                    if qid in excluded:
+                        continue
+
+                    excluded.add(qid)
+                    new_ids += 1
+
+                    if not _jeopardy_audio_presentation_compatible(
+                        question
+                    ):
+                        continue
+
+                    selected.append(
+                        _project_jeopardy_gameplay_question(
+                            question
+                        )
+                    )
+
+                if new_ids == 0:
+                    break
+
+            return selected[:count]
+
+
+        def sample_text_questions(category, count):
+            """Dispatch text selection by question format."""
+
+            if count <= 0:
+                return []
+
+            if question_format == "pyramidal":
+
+                return sample_pyramidal_questions(
+                    category, count
+                )
+
+            if question_format == "single_clue":
+
+                return sample_single_clue_questions(
+                    category, count
+                )
+
+            # Any-format category mapping.
+            #
+            # Map only clearly corresponding legacy labels.
+            # Avoid treating narrower Jeopardy categories
+            # as exact matches for broader QANTA categories.
+            legacy_to_jeopardy = {
+                "Science": "Science & Technology",
+                "Mythology": "Mythology & Folklore",
+                "Trash": "Pop Culture & Entertainment"
+            }
+
+            jeopardy_to_legacy = {
+                value: key
+                for key, value in legacy_to_jeopardy.items()
+            }
+
+            pyramidal_category = (
+                jeopardy_to_legacy.get(category, category)
+            )
+
+            single_clue_category = (
+                legacy_to_jeopardy.get(category, category)
+            )
+
+            pyramidal = []
+
+            if pyramidal_category in legacy_text_categories:
+
+                pyramidal = sample_pyramidal_questions(
+                    pyramidal_category, count
+                )
+
+            single_clue = sample_single_clue_questions(
+                single_clue_category, count
+            )
+
+            combined = {}
+
+            for question in pyramidal + single_clue:
+
+                combined.setdefault(
+                    question["qb_id"],
+                    question
+                )
+
+            results = list(combined.values())
+
+            random.shuffle(results)
+
+            return results[:count]
+
+
+        if mode == "audio_trivia":
+
+            questions = sample_questions(
+                "audita", audio_category, batch_size
+            )
+
+        elif mode == "text_trivia":
+
+            questions = sample_text_questions(
+                text_category, batch_size
+            )
+
+        elif mode == "mixed_trivia":
+
+            if reader_mode == "human" and batch_size < 2:
+                return _make_err_response(
+                    "Mixed human trivia requires at least two questions",
+                    "questions_not_found",
+                    HTTPStatus.NOT_FOUND,
+                    log_msg=True
+                )
+
+            audio_count = batch_size // 2
+            text_count = batch_size // 2
+
+            # Randomly assign the extra question
+            # when the requested batch size is odd.
+            if batch_size % 2:
+                if random.choice([True, False]):
+                    audio_count += 1
+                else:
+                    text_count += 1
+
+            audio_questions = sample_questions(
+                "audita", audio_category, audio_count
+            )
+
+            text_questions = sample_text_questions(
+                text_category, text_count
+            )
+
+            if (len(audio_questions) != audio_count or
+                    len(text_questions) != text_count):
+                return _make_err_response(
+                    "Not enough questions in the selected categories",
+                    "questions_not_found",
+                    HTTPStatus.NOT_FOUND,
+                    log_msg=True
+                )
+
+            questions = audio_questions + text_questions
+            random.shuffle(questions)
+
+        else:
+            abort(HTTPStatus.BAD_REQUEST,
+                  description="Invalid question mode")
+
+        if not questions:
+            return _make_err_response(
+                "Could not find any questions",
+                "questions_not_found",
+                HTTPStatus.NOT_FOUND,
+                log_msg=True
+            )
+
+        return {"results": questions}
 
     @app.route("/question", methods=["GET"])
     def pick_game_question():
@@ -6524,12 +7374,6 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         if difficulty_range_arg:
             difficulty_range = [int(num) for num in re.split(r",\s*", difficulty_range_arg)]
             query['difficultyNum'] = {'$gte': difficulty_range[0], '$lte': difficulty_range[1]}
-
-        # The lobby's "Question set": "audita" (audio clips) or "qanta" (quiz bowl, read by TTS).
-        # Omitted = both pools, as before.
-        dataset = request.args.get("dataset")
-        if dataset:
-            query['dataset'] = dataset
 
         # "Read by a person" games draw only from questions someone has recorded.
         if request.args.get("humanOnly") in ("1", "true"):
@@ -6908,21 +7752,20 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
                     }, {"transcript": 1})
                 }
 
-                candidates = qtpm.rec_questions.find(
-                    query,
-                    {
-                        "_id": 0,
-                        "qb_id": 1,
-                        "transcript": 1,
-                        "tokenizations": 1,
-                        "category": 1,
-                        "recDifficulty": 1
-                    }
-                )
+                # Thousands of documents, and Atlas can take 15+ s to send them: fetched once and
+                # reused for 10 minutes (the pool of questions changes rarely).
+                # The player's own exclusions are applied here instead of in the query, so every
+                # player shares one cached list.
+                own_excluded_set = set(own_excluded)
+                candidates = [
+                    row for row in _cached_rec_question_rows(
+                        dict(query, qb_id={"$ne": None}),
+                        _RECORDING_CANDIDATE_FIELDS
+                    )
+                    if row.get("qb_id") not in own_excluded_set
+                ]
 
-                coverage_counts = count_uncovered_audio_questions(
-                    qtpm.database, human_ids
-                )
+                coverage_counts = _cached_uncovered_audio_counts(human_ids)
 
                 pending_texts = {
                     narration_key(row.get("transcript"))
@@ -7419,114 +8262,43 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
     @app.route("/upvote/<audio_id>", methods=["PATCH"])
     def upvote(audio_id):
         """Upvote an audio recording."""
-        return _cast_rec_vote(audio_id, 1)
-
-    @app.put("/question/<int:qb_id>/rating")
-    def rate_question(qb_id):
-        """
-        Set the caller's 1–5 star rating of a question (re-rating replaces the old one). Called by the socket
-        server with the player's own ID token, since only it knows which question was just played.
-        """
-        uid = _verify_id_token()["uid"]
-        _block_users(uid)
-        args = request.get_json(silent=True) or {}
-        rating = args.get("rating")
-        if not isinstance(rating, int) or isinstance(rating, bool) or not 1 <= rating <= 5:
+        args = request.get_json()
+        if "userId" not in args:
             return _make_err_response(
-                "Argument 'rating' must be an integer from 1 to 5",
-                "invalid_arg",
+                "Argument 'userId' is undefined",
+                "undefined_arg",
                 HTTPStatus.BAD_REQUEST,
-                ["rating"],
-                True
+                log_msg=True
             )
-        if qtpm.rec_questions.count_documents({"qb_id": qb_id}, limit=1) == 0:
+        uid = args["userId"]
+
+        user = qtpm.users.find_one({"_id": uid})
+        rec_votes = user.get("recVotes") or []
+        has_voted = False
+        for i, rec_vote in enumerate(rec_votes):
+            if rec_vote["id"] == audio_id:
+                has_voted = True
+                if rec_vote["vote"] == 1:  # Avoid upvoting twice.
+                    return '', HTTPStatus.OK
+                else:
+                    qtpm.users.update_one({"_id": uid}, {"$set": {f"recVotes.{i}.vote": 1}})
+                    qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"downvotes": -1}})
+                    break
+
+        if not has_voted:
+            qtpm.users.update_one({"_id": uid}, {"$push": {"recVotes": {"id": audio_id, "vote": 1}}})
+
+        result = qtpm.audio.update_one({"_id": audio_id}, {"$inc": {"upvotes": 1}})
+
+        if result.matched_count == 0:
             return _make_err_response(
-                f"Question with qb_id {qb_id} not found",
+                f"Audio document with ID '{audio_id}' not found",
                 "doc_not_found",
                 HTTPStatus.NOT_FOUND,
-                [qb_id],
+                [audio_id],
                 True
             )
-
-        previous = qtpm.question_ratings.find_one_and_update(
-            {"_id": f"{qb_id}:{uid}"},
-            {"$set": {"qb_id": qb_id, "userId": uid, "rating": rating, "updatedAt": datetime.utcnow()}},
-            upsert=True,
-        )
-        if previous is None:
-            inc = {"ratingSum": rating, "ratingCount": 1}
-        else:
-            inc = {"ratingSum": rating - previous["rating"]}
-        qtpm.question_stats.update_one({"_id": qb_id}, {"$inc": inc}, upsert=True)
         return '', HTTPStatus.OK
-
-    @app.get("/leaderboard/questions")
-    def get_question_leaderboard():
-        """
-        Admin-only (not public yet): questions ranked by question_quality.quality_score, each with the user whose
-        human recording of it is best voted ("recordedBy", null if only the imported reading exists).
-
-        Query args: ``size`` (default DEFAULT_LEADERBOARD_SIZE), ``minPlays`` (default 1; rated-but-unplayed
-        questions are included when minPlays is 0).
-        """
-        uid = _verify_id_token()["uid"]
-        _block_users(uid)
-        profile = qtpm.users.find_one({"_id": uid}, {"permLevel": 1}) or {}
-        if profile.get("permLevel") != "admin":
-            abort(HTTPStatus.FORBIDDEN)
-
-        size = min(request.args.get("size", app.config["DEFAULT_LEADERBOARD_SIZE"], type=int),
-                   app.config["MAX_LEADERBOARD_SIZE"])
-        min_plays = request.args.get("minPlays", 1, type=int)
-
-        scored = []
-        for stats in qtpm.question_stats.find({"plays": {"$gte": min_plays}} if min_plays > 0 else {}):
-            row = question_quality.quality_score(stats)
-            row["qb_id"] = stats["_id"]
-            scored.append(row)
-        scored.sort(key=lambda r: (r["score"], r["plays"]), reverse=True)
-        scored = scored[:size]
-        qb_ids = [r["qb_id"] for r in scored]
-
-        questions = {q["qb_id"]: q for q in qtpm.rec_questions.find(
-            {"qb_id": {"$in": qb_ids}},
-            {"qb_id": 1, "transcript": 1, "answer": 1, "category": 1, "subcategory": 1, "difficulty": 1}
-        )}
-
-        best_rec = {}
-        for audio in qtpm.audio.find(
-                {"qb_id": {"$in": qb_ids}, "recType": "normal", "userId": {"$exists": True, "$ne": None}},
-                {"qb_id": 1, "userId": 1, "upvotes": 1, "downvotes": 1}):
-            current = best_rec.get(audio["qb_id"])
-            if current is None or question_quality.recording_vote_score(audio) > \
-                    question_quality.recording_vote_score(current):
-                best_rec[audio["qb_id"]] = audio
-        usernames = {u["_id"]: u.get("username") for u in qtpm.users.find(
-            {"_id": {"$in": list({a["userId"] for a in best_rec.values()})}}, {"username": 1}
-        )}
-
-        results = []
-        for row in scored:
-            question = questions.get(row["qb_id"])
-            if question is None:  # Stats for a question that has since been removed from the pool
-                continue
-            rec = best_rec.get(row["qb_id"])
-            row.update({
-                "rank": len(results) + 1,
-                "transcript": question.get("transcript", ""),
-                "answer": question.get("answer", ""),
-                "category": question.get("category"),
-                "subcategory": question.get("subcategory"),
-                "difficulty": question.get("difficulty"),
-                "recordedBy": None if rec is None else {
-                    "userId": rec["userId"],
-                    "username": usernames.get(rec["userId"]),
-                    "upvotes": rec.get("upvotes") or 0,
-                    "downvotes": rec.get("downvotes") or 0,
-                },
-            })
-            results.append(row)
-        return {"results": results, "weights": question_quality.WEIGHTS}
 
     @app.route("/validate", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"])
     def check_token():
@@ -7927,8 +8699,7 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         for rec in selected:
             rec_final = {
                 "id": rec["_id"],
-                # Text-only (QANTA) placeholders store no VTT; /hls/vtt/<id> generates it.
-                "vtt": rec.get("vtt"),
+                "vtt": rec["vtt"],
             }
 
             if "oldVtt" in rec:
@@ -7983,6 +8754,39 @@ def create_app(test_overrides: dict = None, test_inst_path: str = None, test_sto
         mailer.sendMail(to=user.email, subject=app.config["REGISTRATION_EMAIL"]["subject"],
                         textbody=app.config["REGISTRATION_EMAIL"]["textBody"],
                         htmlbody=app.config["REGISTRATION_EMAIL"]["htmlBody"])
+
+    # Check any external readings whose audio hasn't been validated yet (see _external_audio_valid).
+    def _warm_external_readings():
+        try:
+            from external_human_readings import eligibility_query, validate_audio
+            pending = [
+                r for r in qtpm.database["ExternalHumanReadings"].find(eligibility_query(), {"audioBytes": 0})
+                if _external_audio_valid(r, validate_audio) is None
+            ]
+            if pending:
+                app.logger.info(f"Checking audio of {len(pending)} external human reading(s) in the background")
+            for reading in pending:
+                _check_external_audio(reading, validate_audio)
+            app.logger.info(f"External human readings checked: {len(_external_audio_checked)} known")
+        except Exception as e:
+            app.logger.warning(f"Could not pre-check external human readings: {e!r}")
+        # Fill the caches behind Start Recording and the human-question count, so the first player
+        # after a restart doesn't wait half a minute for them.
+        try:
+            with app.app_context():
+                human_ids = list(_verified_human_readings())
+                _cached_uncovered_audio_counts(human_ids)
+                _cached_rec_question_rows({
+                    "dataset": "audita",
+                    "qb_id": {"$ne": None},
+                    "transcript": {"$type": "string", "$regex": r"\S"},
+                    "tokenizations.0": {"$exists": True}
+                }, _RECORDING_CANDIDATE_FIELDS)
+            app.logger.info("Recording caches warmed")
+        except Exception as e:
+            app.logger.warning(f"Could not warm recording caches: {e!r}")
+
+    threading.Thread(target=_warm_external_readings, daemon=True, name="warm-external-readings").start()
 
     return app
 

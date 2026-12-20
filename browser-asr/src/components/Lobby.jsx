@@ -3,6 +3,7 @@ import {
     normalizeDifficultyRange,
     supportsDifficulty
 } from "../pyramidalDifficulty";
+import { useTriviaChoices } from "../triviaAvailability";
 // JEOPARDY_FRONTEND_FORMAT_V1
 
 import {
@@ -45,17 +46,16 @@ export const QUESTION_MODES = TRIVIA_MODES;
 
 // How many questions have a person's recording. "Read by a person" plays only those, so the option
 // is unavailable while this is 0. null while loading (the option stays usable until we know).
-export function useHumanQuestionCount(questionSet) {
+export function useHumanQuestionCount() {
     const urls = useRecoilValue(URLS);
     const [count, setCount] = useState(null);
     useEffect(() => {
         let live = true;
-        setCount(null);
-        axios.get(urls['dataflow'] + '/question/human_count', { params: questionSet ? { dataset: questionSet } : {} })
+        axios.get(urls['dataflow'] + '/question/human_count')
             .then((r) => { if (live) setCount(r.data.count); })
             .catch(() => { /* leave it usable; the server reports an empty pool when starting */ });
         return () => { live = false; };
-    }, [urls, questionSet]);
+    }, [urls]);
     return count;
 }
 
@@ -230,6 +230,7 @@ function SettingSlider(props) {
 
 // lobby hook
 function Lobby() {
+    const triviaChoices = useTriviaChoices();
     const profile = useRecoilValue(PROFILE);
     const username = profile['username'];
     const [lobbyCode, setLobbyCode] = useRecoilState(LOBBY_CODE);
@@ -260,7 +261,6 @@ function Lobby() {
         (state, newState) => ({...state, ...newState}),
         initialGameSettings
     );
-    const humanCount = useHumanQuestionCount(gameSettings['question_set'] || 'audita');
 
     // The quickstart flag is for this lobby only; the next lobby must open on its settings.
     useEffect(() => {
@@ -625,7 +625,7 @@ function Lobby() {
                                 gap: "8px",
                                 width: "100%"
                             }}>
-                                {TRIVIA_CHOICES.map(mode => (
+                                {triviaChoices.map(mode => (
                                     <button
                                         key={mode.id}
                                         type="button"

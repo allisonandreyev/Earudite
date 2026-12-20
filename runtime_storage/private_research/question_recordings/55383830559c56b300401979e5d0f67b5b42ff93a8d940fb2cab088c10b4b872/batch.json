@@ -1,0 +1,18 @@
+{
+  "batchId": "55383830559c56b300401979e5d0f67b5b42ff93a8d940fb2cab088c10b4b872",
+  "userId": "lG6s7H7wf1cbU7yKe0b3oOFqcb42",
+  "questionId": 42018880778086,
+  "dataset": "audita",
+  "category": "name",
+  "transcript": "What is this song and the name of the person who made it?",
+  "expectedAnswer": "A Hard Day's Night or Beatles",
+  "tokenizations": [
+    [
+      0,
+      57
+    ]
+  ],
+  "submittedAt": 1797801714.760659,
+  "reviewStatus": "pending",
+  "sentenceCount": 1
+}

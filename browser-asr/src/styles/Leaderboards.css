@@ -526,3 +526,14 @@
 .leaderboard-page-body .unified-board {
     overflow-x: auto;
 }
+
+/* Icon + number on one line (question rating stars). */
+.unified-icon-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+}
+
+.unified-table th svg {
+    vertical-align: middle;
+}

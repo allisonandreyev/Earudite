@@ -47,7 +47,6 @@ export const TRIVIA_CHOICES = [
         format: "single_clue",
         label: "Single-Clue Text Trivia",
         help: "Short Jeopardy-style questions.",
-        icon: "📖",
         phrases: ["single clue", "single clue text trivia", "jeopardy questions"]
     },
     {
@@ -56,7 +55,6 @@ export const TRIVIA_CHOICES = [
         format: "pyramidal",
         label: "Pyramidal Text Trivia",
         help: "Traditional Quiz Bowl questions.",
-        icon: "📚",
         phrases: ["pyramidal", "pyramidal text trivia", "quiz bowl questions"]
     },
     {
@@ -65,7 +63,6 @@ export const TRIVIA_CHOICES = [
         format: "any",
         label: "Audio Trivia",
         help: "Questions based on original audio clips.",
-        icon: "🎧",
         phrases: ["audio trivia", "audio questions", "audio mode"]
     },
     {
@@ -74,7 +71,6 @@ export const TRIVIA_CHOICES = [
         format: "any",
         label: "Mixed Trivia",
         help: "A mixture of text and audio questions.",
-        icon: "🔀",
         phrases: ["mixed trivia", "mixed questions", "mixed mode"]
     }
 ];

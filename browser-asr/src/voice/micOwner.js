@@ -23,8 +23,7 @@ export const MAX_ALTERNATIVES = 5;
 
 // Every result of the current recognizer session, each as its alternatives [{text, conf}], indexed
 // by result index (which restarts at 0 per session). AnswerBox reads it at submit to send the
-// n-best transcripts of the answer. A buzz always restarts the recognizer, so the session holds the
-// answer (plus a trailing "submit"), not the question audio before it.
+// n-best transcripts of a spoken answer to the DAN answer judge (quizzr-server/dan_judge.py).
 let sessionResults = [];
 
 // The current session as up to `max` whole-utterance transcripts, best first. Transcript k takes
@@ -43,15 +42,24 @@ export function sessionHypotheses(max = MAX_ALTERNATIVES) {
   }
   return out;
 }
+
 try {
   const recognition = SpeechRecognition.getRecognition();
   if (recognition) {
     recognition.lang = RECOGNITION_LANGUAGE;
-    // Ask for the recognizer's runner-up transcripts too (each with a confidence). The answer judge
-    // weighs them (quizzr-server/asr_noise.py, dan_judge.py): the right word is often the
-    // second guess ("copland" behind "copeland"). Only alternative [0] feeds the transcript, so
-    // nothing else changes. Browsers that ignore it (Safari) return one transcript, as before.
+    // Ask for the recognizer's runner-up transcripts too (each with a confidence). The DAN answer
+    // judge weighs them: the right word is often the second guess ("copland" behind "copeland").
+    // Only alternative [0] feeds the transcript, so nothing else changes. Browsers that ignore it
+    // (Safari) return one transcript, as before.
     recognition.maxAlternatives = MAX_ALTERNATIVES;
+    // Recorded by listeners of our own, so react-speech-recognition's handling is untouched.
+    recognition.addEventListener("start", () => { sessionResults = []; });
+    recognition.addEventListener("result", (event) => {
+      const results = event.results;
+      for (let i = event.resultIndex || 0; i < results.length; ++i) {
+        sessionResults[i] = Array.from(results[i]).map((a) => ({ text: a.transcript, conf: a.confidence || 0 }));
+      }
+    });
   }
 } catch (e) {
   // no Web Speech support in this browser — nothing to configure

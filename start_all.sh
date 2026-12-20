@@ -83,10 +83,13 @@ if check_port_free 5110 "quizzr-server"; then
   # that touches an Objective-C class the parent was mid-initializing is killed outright. Once the
   # original workers die for any reason, every replacement crashes at boot and the master
   # respawns them forever — :5110 stays bound but never answers, so login hangs on "Loading".
+  # gthread + --timeout 180: Atlas can be very slow, and with one sync worker a single slow query
+  # blocked every other request and then got the worker killed at 30 s (nothing loaded at all).
   ( cd "$ROOT_DIR/quizzr-server" && \
     OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES \
     CONNECTION_STRING="$CONNECTION_STRING" nohup "$PY_BIN/gunicorn" \
-      -w 1 -b 0.0.0.0:5110 "server:create_app()" >> /tmp/quizzr_server.log 2>&1 & disown )
+      -w 1 --worker-class gthread --threads 8 --timeout 180 \
+      -b 0.0.0.0:5110 "server:create_app()" >> /tmp/quizzr_server.log 2>&1 & disown )
   wait_for_port 5110 "quizzr-server"
 fi
 

@@ -1961,20 +1961,6 @@ def download_and_transcode(qid: str, output_dir: str, qb_id: int | None = None,
 
     # The stored VTT carries a placeholder duration (the importer cannot know clip lengths without
     # downloading all 9,686 files), so stretch the single cue over the clip's real duration.
-    # The game's question clock comes from that same placeholder VTT (30 s), so a longer clip used
-    # to be cut off by the clock (a 39 s clip got 30 s). clip_extra is the shortfall, reported to the
-    # game on top of the reading's lead. Never negative: a short clip keeps the time players are
-    # used to for thinking after it ends.
-    clip_extra = 0.0
-    if used_dataset:
-        try:
-            placeholder = vtt_duration(fixed) if has_subtitles else 0.0
-            clip_extra = max(0.0, get_audio_duration(audio_path) - placeholder) if placeholder > 0 else 0.0
-            if clip_extra:
-                print(f"[HLS] Clip for {qid} runs {clip_extra:.1f}s past its placeholder VTT; extending the clock")
-        except Exception as e:
-            print(f"[HLS] Clip length check failed for {qid}: {e}")
-
     if used_dataset and has_subtitles:
         try:
             audio_dur = get_audio_duration(audio_path) + lead

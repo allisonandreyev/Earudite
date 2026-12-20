@@ -1,4 +1,5 @@
 import firebase from "firebase";
+import { useTriviaChoices } from "../triviaAvailability";
 import {
     loadRecordingDraft,
     saveRecordingDraft,
@@ -168,6 +169,7 @@ function validateRecordingSettings(settings) {
 
 
 function Shop() {
+    const recordingTypes = useTriviaChoices();
     const [shopScreen, setShopScreen] = useState("home");
     const [recordingPreference, setRecordingPreference] =
         useState("recommended");
@@ -1020,7 +1022,7 @@ function Shop() {
                         display: "grid",
                         gridTemplateColumns: "repeat(2, minmax(0, 1fr))"
                     }}>
-                        {RECORDING_TYPES.map((type) => (
+                        {recordingTypes.map((type) => (
                             <button
                                 type="button"
                                 key={type.id}
@@ -1125,7 +1127,6 @@ function Shop() {
                         disabled={draftChecking || Boolean(savedDraft)}
                     >
                         <strong>Start Recording</strong>
-                        <span>Find questions to record.</span>
                     </button>
                 </div>
             </div>

@@ -1,5 +1,6 @@
 import "../styles/Tutorial.css";
 import TutorialPractice from "./TutorialPractice";
+import TutorialClassic from "./TutorialClassic";
 
 import { useEffect, useRef, useState } from "react";
 import { SCREEN, PREVSCREEN, INTERFACE_NAME } from "../store";
@@ -657,4 +658,32 @@ function Tutorial({ onClose }) {
     );
 }
 
-export default Tutorial;
+// The chapter tutorial needs public/assets/tutorial/ (chapters.json, practice.json, media), which isn't
+// in the repo yet. Until it is, show the original animated tutorial instead of an error. Checked once
+// per page load; the dev server and the Node host both answer a missing file with index.html, so the
+// check is "does it parse as a chapter list", not the status code.
+let chapterCheck = null;
+function chaptersAvailable() {
+    if (!chapterCheck) {
+        chapterCheck = fetch(`${BASE}/chapters.json`)
+            .then(response => (response.ok ? response.json() : null))
+            .then(data => Array.isArray(data) && data.length > 0)
+            .catch(() => false);
+    }
+    return chapterCheck;
+}
+
+function TutorialWithFallback(props) {
+    const [available, setAvailable] = useState(null);
+
+    useEffect(() => {
+        let active = true;
+        chaptersAvailable().then(ok => { if (active) setAvailable(ok); });
+        return () => { active = false; };
+    }, []);
+
+    if (available === null) return null;
+    return available ? <Tutorial {...props}/> : <TutorialClassic {...props}/>;
+}
+
+export default TutorialWithFallback;

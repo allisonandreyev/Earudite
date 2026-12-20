@@ -999,7 +999,7 @@ def answer(json, methods=['GET', 'POST']):
             ctx["submission"]["rawASRTranscript"] = raw[:10000]
             ctx["submission"]["asrSource"] = source
 
-    answered = games[lobby].answer(username, json['answer'])
+    answered = games[lobby].answer(username, json['answer'], json.get('alternatives'))
     if answered is None:
         return  # a duplicate of an answer already being checked; the first one decides
     if not answered:
@@ -1152,6 +1152,36 @@ def recording_feedback(data):
 
 
 # Socket endpoint for Whisper audio answer results
+# Socket endpoint for a 1-5 star rating of the question (not the recording) that just ended.
+# Question-quality leaderboard; the client only shows the stars to admins for now (featureFlags.js).
+@socketio.on('ratequestion')
+def ratequestion(json, methods=['GET', 'POST']):
+    user = get_user(json['auth'])
+    lobby = resolve_lobby(user['username'])
+    if lobby is None or lobby not in games:
+        return
+    game = games[lobby]
+    idx = getattr(game, "last_question_idx", None)
+    rating = json.get('rating')
+    if idx is None or not 0 <= idx < len(game.questions):
+        return
+    if not isinstance(rating, int) or isinstance(rating, bool) or not 1 <= rating <= 5:
+        return
+    qb_id = game.questions[idx][1]
+    print(f"{user['username']} rated question {qb_id}: {rating}/5")
+
+    def _send():
+        try:
+            r = requests.put(os.environ.get("BACKEND_URL") + f"/question/{qb_id}/rating",
+                             headers={"Authorization": json['auth']}, json={"rating": rating}, timeout=10)
+            if r.status_code >= 400:
+                print(f"Question rating failed: {r.status_code} {r.text[:200]}")
+        except Exception as e:
+            print(f"Question rating failed: {e}")
+
+    eventlet.spawn(_send)
+
+
 @socketio.on('audioanswer')
 def audioanswer(json, methods=['GET', 'POST']):
     user = get_user(json['auth'])

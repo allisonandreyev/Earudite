@@ -20,7 +20,8 @@ import {
 import {
   claimMic,
   releaseMic,
-  captureProcessedMicrophone
+  captureProcessedMicrophone,
+  sessionHypotheses
 } from "../voice/micOwner";
 import LegacyVoiceAnswering from "./LegacyVoiceAnswering.jsx";
 import "../pkg/StackedProgressBar.css";
@@ -341,10 +342,6 @@ function AnswerBox(props) {
   const transitionActiveRef = useRef(!!props.transitionActive);
   transitionActiveRef.current = !!props.transitionActive;
   const answerRef = useRef(props.answer);
-  // The last answer text that came from Web Speech, and the word index it started at. At submit,
-  // if the box still holds exactly that text (the player didn't type over it), the recognizer's
-  // n-best transcripts go to the judge with it. See micOwner.sessionHypotheses.
-  const voiceAnswerRef = useRef({ text: '', from: 0 });
   const actionRef = useRef({});
 
   // WAKE WORD: Web Speech, not whisper.
@@ -494,7 +491,6 @@ function AnswerBox(props) {
     submittedRef.current = true;
     markConsumed();
     const answer = textOverride !== undefined ? textOverride : props.answer;
-    const alternatives = voiceAlternatives(answer);
     // Discard the audio this answer was transcribed from, on EVERY submit path.
     //
     // Only the spoken-"submit" path used to do this. Clicking Submit (or pressing Enter) left the
@@ -505,24 +501,31 @@ function AnswerBox(props) {
     resetLocalBuffer();
     lastLocalTranscribeRef.current = Date.now();
     // Preserve server-side audio until the answer handler captures it.
-    props.submit(answer, rawASRRef.current);
+    const alternatives = voiceAlternatives(answer, rawASRRef.current);
+    props.submit(
+      answer,
+      alternatives.length ? { ...rawASRRef.current, alternatives } : rawASRRef.current
+    );
     rawASRRef.current = null;
     props.setAnswer("");
   }
 
-  // The recognizer's alternative transcripts of this answer, cleaned the same way as the answer
-  // itself (words before the answer start and the "submit" keyword removed). Empty when the answer
-  // was typed or edited by hand, or the browser gives no alternatives.
-  function voiceAlternatives(answer) {
+  // The recognizer's alternative transcripts of this answer (for the DAN answer judge), cleaned the
+  // same way as the answer itself: words before the answer start and the "submit" keyword removed.
+  // Empty when the answer was typed or edited by hand, or the browser gives no alternatives.
+  function voiceAlternatives(answer, raw) {
+    if (!answer || !raw || raw.asrSource !== "web_speech" || typeof raw.from !== "number") return [];
     const norm = (t) => speechTokens(t).map(normToken).filter(Boolean).join(' ');
-    const v = voiceAnswerRef.current;
-    if (!answer || !v.text || norm(answer) !== norm(v.text)) return [];
+    if (norm(answer) !== norm(processTranscription(raw.rawASRTranscript || "").cleaned)) return [];
     const out = [];
     for (const h of sessionHypotheses()) {
       const tokens = speechTokens(h.text);
-      const { cleaned } = processTranscription(tokens.slice(Math.min(v.from, tokens.length)).join(' '));
+      const { cleaned } = processTranscription(tokens.slice(Math.min(raw.from, tokens.length)).join(' '));
       if (cleaned && !out.some((o) => norm(o.text) === norm(cleaned))) out.push({ text: cleaned, conf: h.conf });
     }
+    // The best hypothesis must be the answer itself; if it isn't, the recognizer session and the
+    // transcript are out of step and the alternatives can't be trusted.
+    if (!out.length || norm(out[0].text) !== norm(answer)) return [];
     return out;
   }
 
@@ -944,7 +947,6 @@ function AnswerBox(props) {
     rawASRRef.current = null;
     buzzSentAtRef.current = 0;
     pausedForBuzzRef.current = false;
-    voiceAnswerRef.current = { text: '', from: 0 };
     if (!(props.buzzer && props.buzzer === username && phaseMarkedRef.current)) markConsumed();
     phaseMarkedRef.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -966,11 +968,11 @@ function AnswerBox(props) {
       const rawText = tokens.slice(from).join(' ');
       rawASRRef.current = {
         rawASRTranscript: rawText,
-        asrSource: "web_speech"
+        asrSource: "web_speech",
+        from  // word index where the answer starts, for voiceAlternatives()
       };
       const { cleaned, hasSubmit } = processTranscription(rawText);
       if (voiceDebug()) console.log('[voice] answer', JSON.stringify(cleaned), '| submit:', hasSubmit);
-      voiceAnswerRef.current = { text: cleaned, from };
       props.setAnswer(cleaned);
       if (hasSubmit) actionRef.current.submit1(cleaned);
       return;

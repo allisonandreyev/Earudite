@@ -26,7 +26,6 @@ import {
 } from "../voice/systemSpeech";
 
 
-import { canSeeQuestionQuality } from "../featureFlags";
 // import axios from 'axios';
 
 // icons
@@ -36,6 +35,7 @@ import ThumbUpIcon from '@material-ui/icons/ThumbUp';
 import ThumbDownIcon from '@material-ui/icons/ThumbDown';
 import StarIcon from '@material-ui/icons/Star';
 import StarBorderIcon from '@material-ui/icons/StarBorder';
+import { canSeeQuestionQuality } from "../featureFlags";
 import CheckIcon from '@material-ui/icons/Check';
 import VolumeUpIcon from '@material-ui/icons/VolumeUp';
 
@@ -111,6 +111,53 @@ function PreviousAnswers(props) {
         </div>
     </div>
   )
+}
+
+// 1-5 stars for the question (not the recording) that just ended, for the question-quality
+// leaderboard. Unreleased: only admins see it until featureFlags.QUESTION_QUALITY_PUBLIC is on.
+// The socket server rates its game.last_question_idx, so this needs no question id of its own.
+function QuestionStarRating() {
+  const socket = useRecoilValue(SOCKET);
+  const authtoken = useRecoilValue(AUTHTOKEN);
+  const profile = useRecoilValue(PROFILE);
+  const [stars, setStars] = useState(0);
+  const [hoverStars, setHoverStars] = useState(0);
+
+  if (!canSeeQuestionQuality(profile)) return null;
+
+  function rate(value) {
+    setStars(value);
+    if (socket) socket.emit("ratequestion", { auth: authtoken, rating: value });
+  }
+
+  return (
+    <div className="game-rate-popup-box">
+      <div className="game-rate-wrapper">
+        <div className="game-rate-header">
+          <div className="game-rate-header-title">
+            {stars ? "Thanks! Rating saved." : "Rate this question"}
+          </div>
+        </div>
+        <div className="game-rate-stars" onMouseLeave={() => setHoverStars(0)}>
+          {[1, 2, 3, 4, 5].map(n => (
+            <button
+              key={n}
+              type="button"
+              className="game-rate-star"
+              aria-label={n + " star" + (n === 1 ? "" : "s")}
+              aria-pressed={stars === n}
+              onMouseEnter={() => setHoverStars(n)}
+              onClick={() => rate(n)}
+            >
+              {n <= (hoverStars || stars)
+                ? <StarIcon style={{ color: "#F5C451" }}/>
+                : <StarBorderIcon style={{ color: "lightgray" }}/>}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // HUMAN_READING_RATINGS_V1
@@ -1037,10 +1084,6 @@ function Game() {
       totalTimeSetRef.current = false;
     };
 
-    const questionEndedListener = (data) => {
-      setEndedReader((data && data["reader"]) || null);
-    };
-
     const hlsPlayListener = (data) => {
       const video = document.getElementById("hls");
 
@@ -1063,7 +1106,6 @@ function Game() {
     state.socket.on("answeredcorrectly", answeredCorrectlyListener);
     state.socket.on("hlsupdate", hlsListener);
     state.socket.on("hlsplay", hlsPlayListener);
-    state.socket.on("questionended", questionEndedListener);
 
     return function cleanSockets() {
       state.socket.off("connect", reconnectListener);
@@ -1073,7 +1115,6 @@ function Game() {
       state.socket.off("answeredcorrectly", answeredCorrectlyListener);
       state.socket.off("hlsupdate", hlsListener);
       state.socket.off("hlsplay", hlsPlayListener);
-      state.socket.off("questionended", questionEndedListener);
     };
     // Registered once per socket. This effect previously had NO dependency array, so it tore down
     // and re-attached all six handlers on every single render — and the server emits gamestate
@@ -1208,6 +1249,11 @@ function Game() {
     ) {
       payload.rawASRTranscript = asrMetadata.rawASRTranscript;
       payload.asrSource = asrMetadata.asrSource;
+    }
+
+    // n-best transcripts of a spoken answer, for the DAN answer judge (see AnswerBox.voiceAlternatives)
+    if (asrMetadata && Array.isArray(asrMetadata.alternatives) && asrMetadata.alternatives.length) {
+      payload.alternatives = asrMetadata.alternatives;
     }
 
     state.socket.emit("answer", payload);
@@ -1377,12 +1423,16 @@ function Game() {
           </div>
 
           {state.transition &&
-            !state.transition.first_question &&
-            ratingTarget && (
-              <GameRatePopup
-                key={ratingTarget.streamId}
-                target={ratingTarget}
-              />
+            !state.transition.first_question && (
+              <div className="game-rate-stack">
+                {ratingTarget && (
+                  <GameRatePopup
+                    key={ratingTarget.streamId}
+                    target={ratingTarget}
+                  />
+                )}
+                <QuestionStarRating key={state.round + ":" + state.question}/>
+              </div>
           )}
 
           <div class="game1-big-white-panel">
@@ -1683,10 +1733,13 @@ function Game() {
 
       return (
         <div class="big-white-panel-wrapper">
-          <GameRatePopup
-            key={ratingTarget?.streamId || "no-rating"}
-            target={ratingTarget}
-          />
+          <div className="game-rate-stack">
+            <GameRatePopup
+              key={ratingTarget?.streamId || "no-rating"}
+              target={ratingTarget}
+            />
+            <QuestionStarRating key="final"/>
+          </div>
           <div class="big-white-panel">
             <div class="game-postgame-content-wrapper">
               <div class="game-postgame-standings-title">Final Standings</div>
@@ -1727,10 +1780,13 @@ function Game() {
 
       return (
         <div class="big-white-panel-wrapper">
-          <GameRatePopup
-            key={ratingTarget?.streamId || "no-rating"}
-            target={ratingTarget}
-          />
+          <div className="game-rate-stack">
+            <GameRatePopup
+              key={ratingTarget?.streamId || "no-rating"}
+              target={ratingTarget}
+            />
+            <QuestionStarRating key="final"/>
+          </div>
           <div class="big-white-panel">
             <div class="game-postgame-content-wrapper">
               <div class="game-postgame-standings-title">Final Standings</div>

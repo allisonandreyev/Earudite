@@ -50,6 +50,13 @@ import {
     getTextCategoryLabel
 } from "../triviaModes";
 import FlashOnIcon from '@material-ui/icons/FlashOn';
+import { useTriviaChoices } from "../triviaAvailability";
+import MenuBookIcon from '@material-ui/icons/MenuBook';
+import LibraryBooksIcon from '@material-ui/icons/LibraryBooks';
+import HeadsetIcon from '@material-ui/icons/Headset';
+import ShuffleIcon from '@material-ui/icons/Shuffle';
+import MicIcon from '@material-ui/icons/Mic';
+import ComputerIcon from '@material-ui/icons/Computer';
 
 
 
@@ -61,6 +68,14 @@ import GamemodeIcon4 from '../assets/gamemode-icon-4.svg';
 import GamemodeIcon5 from '../assets/gamemode-icon-5.svg';
 import GamemodeIcon6 from '../assets/gamemode-icon-6.svg';
 import GamemodeIcon7 from '../assets/gamemode-icon-7.svg';
+
+// Icon for each TRIVIA_CHOICES entry (triviaModes.ts), by id.
+const TRIVIA_CHOICE_ICONS = {
+    single_clue_text: MenuBookIcon,
+    pyramidal_text: LibraryBooksIcon,
+    audio_trivia: HeadsetIcon,
+    mixed_trivia: ShuffleIcon,
+};
 
 
 // class for gamesettings object
@@ -405,6 +420,7 @@ const CATEGORY_VOICE_PHRASES = {
 };
 
 function QuickPlayCard({ setupOpen, setSetupOpen }) {
+    const triviaChoices = useTriviaChoices();
     const socket = useRecoilValue(SOCKET);
     const setLobbyCode = useSetRecoilState(LOBBY_CODE);
     const setPlayScreen = useSetRecoilState(PLAY_SCREEN);
@@ -941,7 +957,7 @@ function QuickPlayCard({ setupOpen, setSetupOpen }) {
                 </div>
 
                 <div className="quick-format-grid quick-mode-grid">
-                    {TRIVIA_CHOICES.map(item => (
+                    {triviaChoices.map(item => (
                         <button
                             key={item.id}
                             type="button"
@@ -958,7 +974,10 @@ function QuickPlayCard({ setupOpen, setSetupOpen }) {
                             }}
                         >
                             <div className="quick-setup-option-icon">
-                                {item.icon}
+                                {(() => {
+                                    const Icon = TRIVIA_CHOICE_ICONS[item.id];
+                                    return Icon ? <Icon fontSize="inherit"/> : null;
+                                })()}
                             </div>
 
                             <div className="quick-format-title">
@@ -1054,7 +1073,9 @@ function QuickPlayCard({ setupOpen, setSetupOpen }) {
                             onClick={() => chooseReaderMode(item)}
                         >
                             <div className="quick-setup-option-icon">
-                                {item.id === "human" ? "🎙️" : "💻"}
+                                {item.id === "human"
+                                    ? <MicIcon fontSize="inherit"/>
+                                    : <ComputerIcon fontSize="inherit"/>}
                             </div>
 
                             <div className="quick-format-title">

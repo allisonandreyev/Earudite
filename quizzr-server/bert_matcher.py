@@ -55,17 +55,6 @@ _CREATOR_Q_RE = re.compile(
     r"president|scientist|painter|king|queen|emperor|leader|person|character|comedian|impersonating|who)\b",
     re.IGNORECASE,
 )
-# Quiz bowl giveaways name many more kinds of person ("name this Union general", "this Baroque
-# sculptor"). Used only for tossups, against the giveaway sentence, so AUDITA judging is unchanged.
-_TOSSUP_CREATOR_Q_RE = re.compile(
-    _CREATOR_Q_RE.pattern[:-len(r")\b")] +
-    r"|general|admiral|commander|sculptor|architect|physicist|chemist|biologist|astronomer|"
-    r"mathematician|inventor|engineer|novelist|playwright|dramatist|essayist|critic|lyricist|"
-    r"economist|psychologist|sociologist|anthropologist|historian|theologian|thinker|statesman|"
-    r"politician|ruler|monarch|pharaoh|sultan|tsar|czar|pope|saint|prophet|explorer|"
-    r"choreographer|dancer|photographer|dictator|man|woman|figure)\b",
-    re.IGNORECASE,
-)
 # "What TV show is this clip from?" -> "Seinfeld - Big Move": the show is the answer, the episode is detail.
 _SCREEN_Q_RE = re.compile(r"\b(?:tv show|movie)\b", re.IGNORECASE)
 
@@ -255,7 +244,7 @@ def _names(candidate: str, part: str, kind: str, min_similarity: float) -> bool:
     return len(part_words & guess_words) / len(part_words) >= MIN_TITLE_COVERAGE
 
 
-def required_parts(alternate: str, question: str, tossup: bool = False) -> List[tuple]:
+def required_parts(alternate: str, question: str) -> List[tuple]:
     """The parts of one answer alternate a guess has to name, given what the question asks.
 
     The model can't do this itself: it accepted the composer alone for "Name the piece" 61-94%
@@ -270,7 +259,6 @@ def required_parts(alternate: str, question: str, tossup: bool = False) -> List[
     names) or "title" (which needs most of its words).
     """
     question = " ".join(question.split())
-    creator_q = _TOSSUP_CREATOR_Q_RE if tossup else _CREATOR_Q_RE
     work = creator = None
     by = re.fullmatch(r"(.+?)\s+by\s+(.+)", alternate, re.IGNORECASE)
     dash = re.fullmatch(r"(.+?)\s+-\s+(.+)", alternate)
@@ -287,11 +275,11 @@ def required_parts(alternate: str, question: str, tossup: bool = False) -> List[
     if work is None:
         # Shorthand alternates of a two-part answer ("Mozart VC", "Chopin's Etudes") hold both
         # parts in one string, so they need most of their words like a title does.
-        person = creator_q.search(question) and not _TWO_PART_Q_RE.search(question)
+        person = _CREATOR_Q_RE.search(question) and not _TWO_PART_Q_RE.search(question)
         return [(alternate, "creator" if person else "title")]
     if _TWO_PART_Q_RE.search(question):
         return [(work, "title"), (creator, "creator")]
-    if creator_q.search(question):
+    if _CREATOR_Q_RE.search(question):
         return [(creator, "creator")]
     return [(work, "title")]
 
@@ -314,7 +302,25 @@ def score(guess: str, reference: str, question: str = "") -> Optional[float]:
         return _score_one(reference, candidate, question or "")
 
 
-# Quiz bowl tossups (the QANTA pool) end in a giveaway that says what is being asked: "For 10
+def string_judge(guess: str, answer: str, min_similarity: float, min_phonetic: Optional[float]) -> dict:
+    """The fallback judge used while the model isn't loaded: fuzzy string match, then Soundex.
+
+    Accepts when ``fuzz.token_set_ratio(guess, answer) >= min_similarity``, or, failing that,
+    when the Soundex codes of the two match at ``min_phonetic`` or above (a phonetically right
+    answer that was misspelled or mis-transcribed, "neechee" for "Nietzsche"). Pass
+    ``min_phonetic=None`` to skip the Soundex step. Returns the scores so callers can log them."""
+    similarity = fuzz.token_set_ratio(guess, answer)
+    result = {"correct": similarity >= min_similarity, "similarity": similarity}
+    if not result["correct"] and min_phonetic is not None:
+        guess_code, answer_code = soundex.encode_phrase(guess), soundex.encode_phrase(answer)
+        result.update(guess_soundex=guess_code, answer_soundex=answer_code)
+        if guess_code and answer_code:
+            result["phonetic_similarity"] = fuzz.token_set_ratio(guess_code, answer_code)
+            result["correct"] = result["phonetic_similarity"] >= min_phonetic
+    return result
+
+
+# Used by dan_judge.featurize (the DAN answer judge). Quiz bowl tossups (the QANTA pool) end in a giveaway that says what is being asked: "For 10
 # points, name this American composer of ...". AUDITA prompts never contain it.
 _ASK_CLAUSE_RE = re.compile(r"\b(?:for (?:10|ten|15|fifteen|20|twenty) points|ftp)\b", re.IGNORECASE)
 
@@ -336,20 +342,8 @@ def ask_clause(question: str) -> str:
     return sentences[-1] if sentences else question
 
 
-def _is_surname_of(candidate: str, part: str) -> bool:
-    """Quiz bowl's rule: a person's surname is enough ("hooker" for Joseph Hooker). The guess must
-    end in the answer's last name and add no words the answer doesn't have, so "Leo Tolstoy" counts
-    for Leo Nikolayevich Tolstoy but "George Grass" doesn't count for Günter Grass."""
-    answer_words = soundex.tokenize(part)
-    guess_words = soundex.tokenize(candidate)
-    # A one-word answer has no surname to shorten to; without this, spelling correction turned
-    # "trident" into "Triton" and it passed as Triton's "surname".
-    return bool(len(answer_words) >= 2 and guess_words and guess_words[-1] == answer_words[-1]
-                and set(guess_words) <= set(answer_words))
 
-
-def judge(guess: str, answer: str, question: str, min_similarity: float, min_score: float,
-          tossup: bool = False) -> Optional[dict]:
+def judge(guess: str, answer: str, question: str, min_similarity: float, min_score: float) -> Optional[dict]:
     """Decide whether ``guess`` earns the points. None if the model isn't loaded.
 
     Accepted when the guess is the answer's initials, or when for some alternate of the
@@ -360,11 +354,6 @@ def judge(guess: str, answer: str, question: str, min_similarity: float, min_sco
     """
     if not is_ready():
         return None
-    # tossup=True for quiz bowl questions (the QANTA pool): judge against the giveaway sentence,
-    # and accept a person's surname without asking the model, which scored bare surnames 0.2-0.46
-    # even against the giveaway. AUDITA questions (tossup=False) are judged exactly as before.
-    if tossup:
-        question = ask_clause(question)
     reason = veto(guess, answer)
     if reason is not None:
         return {"correct": False, "reason": reason}
@@ -373,14 +362,9 @@ def judge(guess: str, answer: str, question: str, min_similarity: float, min_sco
     candidate = snap_spelling(guess, answer)
     best = {"correct": False, "reason": "missing_part"}
     for alt in alternates(answer)[1:] or [answer]:
-        parts = required_parts(alt, question or "", tossup)
+        parts = required_parts(alt, question or "")
         if not all(_names(candidate, text, kind, min_similarity) for text, kind in parts):
             continue
-        if tossup and soundex.tokenize(guess) == soundex.tokenize(alt):
-            # The model rejected some verbatim answers ("black holes" for "black holes", 0.48).
-            return {"correct": True, "reason": "exact", "alternate": alt}
-        if tossup and len(parts) == 1 and parts[0][1] == "creator" and _is_surname_of(candidate, parts[0][0]):
-            return {"correct": True, "reason": "surname", "alternate": alt}
         # Judge equivalence against only what was asked: "symphony no 1" scored 0.39 against
         # "Symphony No. 1 by Johannes Brahms" for "Name the work." because the composer was missing.
         reference = alt if len(parts) > 1 else parts[0][0]

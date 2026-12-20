@@ -11,6 +11,9 @@ def narration_key(transcript):
     )
 
 
+_SEGMENTS_OK = {}  # (qb_id, narration key, tokenizations) -> reference_segments() accepted the row
+
+
 def sample_unique_narrations(
     rows, completed_texts, human_ids, count, pool=None,
     coverage_counts=None, pending_texts=()
@@ -26,9 +29,24 @@ def sample_unique_narrations(
         if not key or key in completed_texts:
             continue
 
-        try:
-            reference_segments(row)
-        except ValueError:
+        # reference_segments() is pure CPU and took ~1 ms per row: 6 s for the whole AUDITA pool on
+        # every "Start Recording". Its verdict depends only on the row's text and tokenizations.
+        cache_key = (row.get("qb_id"), key, repr(row.get("tokenizations")))
+        valid = _SEGMENTS_OK.get(cache_key)
+
+        if valid is None:
+            try:
+                reference_segments(row)
+                valid = True
+            except ValueError:
+                valid = False
+
+            if len(_SEGMENTS_OK) > 300000:
+                _SEGMENTS_OK.clear()
+
+            _SEGMENTS_OK[cache_key] = valid
+
+        if not valid:
             continue
 
         groups.setdefault(key, []).append(row)

@@ -1,5 +1,4 @@
 # from inference.audio import AudioClassifier
-import re
 import time
 import requests
 import random
@@ -15,21 +14,9 @@ import asr_retry_research
 # export HLS_os.environ.get("HLS_HANDSHAKE")="Lt\`cw%Y9sg*bJ_~KZ#;|rbfI)nx[r5"
 
 
-# returns the final time of a VTT string passed in, in seconds
+# returns the final time of a VTT string passed in
 def get_final_time(vtt):
-    # The latest cue end anywhere in the VTT. This used to read only the seconds field of the
-    # second-to-last line, so any question longer than a minute (most QANTA readings come close,
-    # and some run to 2.5 minutes) lost its minutes: a 01:12 question got a 12-second clock.
-    ends = re.findall(r"-->\s*((?:\d+:)?\d+:\d+(?:\.\d+)?)", vtt)
-    if not ends:
-        return float(vtt.split("\n")[-2].split(":")[-1])
-    total = 0.0
-    for stamp in ends:
-        seconds = 0.0
-        for part in stamp.split(":"):
-            seconds = seconds * 60 + float(part)
-        total = max(total, seconds)
-    return total
+    return float(vtt.split("\n")[-2].split(":")[-1])
 
 
 def get_minutes_seconds(seconds):
@@ -468,7 +455,9 @@ class Game:
             # Canonical answer for the question that just ended, held for the whole gap so the
             # client can always reveal it. Empty while a question is still in progress.
             self.current_answer_text = ""
-            self.last_question_idx = None  # flat index of the question that most recently ended
+            # Flat index of the question that most recently finished (not skipped). The 1-5 star
+            # question rating shows after the game has moved on, so it must target this one.
+            self.last_question_idx = None
             self.last_answer_meta = None  # {qid, correct, answer, username} of the most recent answer() call
             # Deadline while an answer is being checked against the backend; None otherwise.
             # See _check_answer() for why the buzz timeout has to respect it.
@@ -996,6 +985,8 @@ class Game:
                 )
 
                 self._record_completed_question(completed_idx)
+                if completed_idx not in self.skipped_questions:
+                    self.last_question_idx = completed_idx
 
                 self.question += 1
                 self.active_gap_duration = self.feedback_gap_duration()
@@ -1788,7 +1779,24 @@ class Game:
 
         return bool(recorded)
 
-    def _check_answer(self, answer, qid):
+    @staticmethod
+    def _clean_alternatives(alternatives):
+        """The client's n-best transcripts as compact JSON for /answer (the DAN answer judge), or
+        None. Bounded so a client can't make the request huge: at most 6 transcripts of 200 chars."""
+        if not isinstance(alternatives, list):
+            return None
+        out = []
+        for a in alternatives[:6]:
+            if not isinstance(a, dict) or not isinstance(a.get("text"), str) or not a["text"].strip():
+                continue
+            try:
+                conf = max(0.0, min(1.0, float(a.get("conf") or 0)))
+            except (TypeError, ValueError):
+                conf = 0.0
+            out.append({"text": a["text"].strip()[:200], "conf": round(conf, 4)})
+        return json.dumps(out) if out else None
+
+    def _check_answer(self, answer, qid, alternatives=None):
         """
         Ask the backend whether `answer` is correct.
 
@@ -1816,7 +1824,7 @@ class Game:
         try:
             response = requests.get(
                 os.environ.get("BACKEND_URL") + "/answer",
-                params={"a": answer, "qid": qid},
+                params={"a": answer, "qid": qid, **({"alts": alternatives} if alternatives else {})},
                 headers={"Authorization": self.auth_token},
                 timeout=ANSWER_HTTP_TIMEOUT,
             )
@@ -1933,7 +1941,7 @@ class Game:
         return True
 
 
-    def answer(self, username, answer):
+    def answer(self, username, answer, alternatives=None):
         # if game is over, return 0
         if not self.active_buzz[0]:
             return False
@@ -1948,7 +1956,8 @@ class Game:
             original_question = self.question
 
             correct = self._check_answer(
-                answer, self.answering_ids[self.round - 1][self.question - 1]
+                answer, self.answering_ids[self.round - 1][self.question - 1],
+                self._clean_alternatives(alternatives),
             )
 
             if (
@@ -2360,6 +2369,9 @@ class Game:
             {
                 "id": question[0],
                 "qb_id": question[1],
+                # seconds on the question clock, so the backend can turn buzz times into "how far
+                # into the question" for the question-quality stats (question_quality.py)
+                "length": question[2],
                 "category": self.question_categories[idx],
                 "modality": self.question_modalities[idx],
                 "skipped": idx in self.skipped_questions,
